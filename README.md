@@ -188,11 +188,13 @@ The [verification skill](.cursor/skills/verify-bifrost/SKILL.md) uses a separate
 Rust tool to check the v3 fixture and record public API test results.
 
 ```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
-CI also runs `cargo fmt --check` and
-`cargo clippy --all-targets --all-features -- -D warnings` on Ubuntu and macOS.
+Run `bash scripts/verify-environment.sh` locally after setup to include the
+verification helper, public API checks and synthetic benchmarks.
 
 ## License
 
