@@ -29,19 +29,22 @@ pub enum Error {
     /// A coordinate is non-finite, or the L2 norm is more than
     /// [`crate::vector::UNIT_NORM_TOLERANCE`] from `1`.
     ///
-    /// Returned only when [`crate::Config::check_vectors`] is set (or after
+    /// Always checked by [`crate::HnswBatch::insert`]. For mutable inserts
+    /// and searches, returned when [`crate::Config::check_vectors`] is set (or after
     /// [`crate::HnswIndex::set_check_vectors`] /
     /// [`crate::LoadedHnsw::set_check_vectors`]). Debug builds `debug_assert`
     /// the same contract even when the flag is off. Normalize the vector and
     /// drop NaN/Inf before retrying.
     InvalidVector(&'static str),
-    /// [`crate::HnswIndex::insert`] or [`crate::HnswIndex::build`] reused an
-    /// external ID already in the index.
+    /// An insert reused an external ID in the index or earlier in the batch.
     ///
     /// The payload is the colliding ID. [`crate::HnswIndex::build`] assigns
     /// `0..n-1` and is for an empty index; a second `build` or `build` after
     /// `insert(0, …)` fails here. Choose a free ID, or call `insert` to append.
     DuplicateExternalId(u32),
+    /// An earlier [`crate::HnswBatch::insert`] failed. No prefix may be
+    /// published. Begin a fresh batch on the original snapshot.
+    BatchAborted,
     /// An in-memory or on-disk count cannot be stored in `u32`.
     ///
     /// The graph may hold [`u32::MAX`] nodes (`0..=u32::MAX - 1`). A further
@@ -107,6 +110,7 @@ impl fmt::Display for Error {
             }
             Self::InvalidVector(message) => write!(f, "invalid vector: {message}"),
             Self::DuplicateExternalId(id) => write!(f, "duplicate external ID {id}"),
+            Self::BatchAborted => write!(f, "batch aborted by a previous insertion error"),
             Self::CapacityExceeded(what) => write!(f, "{what} exceeds the on-disk u32 capacity"),
             Self::InvalidNode(node) => write!(f, "invalid node index {node}"),
             Self::InvalidLayer(layer) => write!(f, "invalid graph layer {layer}"),

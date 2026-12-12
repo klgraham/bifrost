@@ -16,10 +16,19 @@ categories = ["algorithms", "data-structures"]
 name = "bifrost"
 
 [dependencies]
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
 crc32fast = "1.5"
 memmap2 = "0.9"
 rand = "0.10"
+rpds = "1.2.1"
+
+[dev-dependencies]
+stats_alloc = "0.1.10"
 
 [[bench]]
 name = "distance"
+harness = false
+
+[[bench]]
+name = "snapshots"
 harness = false

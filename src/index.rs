@@ -1,12 +1,14 @@
-use std::{collections::HashMap, path::Path};
+use std::{path::Path, sync::Arc};
 
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use chacha20::ChaCha12Rng;
+use rand::{RngExt, SeedableRng};
+use rpds::RedBlackTreeMapSync;
 
 use crate::{
     Config, Error, ExternalId, Graph, NodeIndex, NodeMeta, Result,
     layer::{
-        Candidate, SearchGraph, SearchResult, VectorStore, VisitedList, search_knn,
-        search_layer_excluding, select_neighbors_heuristic,
+        Candidate, SearchGraph, SearchResult, VisitedList, search_knn, search_layer_excluding,
+        select_neighbors_heuristic,
     },
     vector::cosine_distance_unchecked,
 };
@@ -25,6 +27,8 @@ pub struct SearchHit {
 
 /// Mutable HNSW index supporting incremental insertion and nearest-neighbor search.
 ///
+/// Call [`HnswIndex::snapshot`] to hold a searchable version while
+/// preparing an independent [`HnswBatch`].
 /// Persist a built index with [`HnswIndex::save`] and later reopen it for
 /// query-only search with [`crate::load_file`] or [`crate::LoadedHnsw::open`].
 /// Construction parameters such as [`Config::m`] and [`Config::dim`] are
@@ -84,19 +88,49 @@ pub struct SearchHit {
 /// ```
 #[derive(Debug)]
 pub struct HnswIndex {
-    config: Config,
-    graph: Graph,
-    pub(crate) vector_data: Vec<f32>,
-    pub(crate) vector_offsets: Vec<u32>,
-    external_to_internal: HashMap<ExternalId, NodeIndex>,
-    pub(crate) entry_point: Option<NodeIndex>,
-    pub(crate) entry_level: u8,
+    state: HnswSnapshot,
     visited: VisitedList,
-    rng: StdRng,
     #[cfg(test)]
     fail_insert_after_append: bool,
     #[cfg(test)]
-    fail_insert_after_first_link: bool,
+    fail_after_prune: bool,
+}
+
+/// An owned, immutable in-memory version of an HNSW index.
+///
+/// Clones share the graph and ID map in O(1). A snapshot is `Send + Sync` and
+/// remains searchable after the writer changes or drops. Each branch starts
+/// with the captured configuration, entry point and random-level generator.
+#[derive(Clone, Debug)]
+pub struct HnswSnapshot {
+    config: Config,
+    graph: Graph,
+    external_to_internal: RedBlackTreeMapSync<ExternalId, NodeIndex>,
+    entry_point: Option<NodeIndex>,
+    entry_level: u8,
+    rng: LevelRng,
+}
+
+// The same ChaCha12 stream as rand 0.10's StdRng, with a seekable cursor.
+// All branches use stream zero. Seeking avoids replaying earlier draws.
+#[derive(Debug)]
+struct LevelRng(ChaCha12Rng);
+
+impl Clone for LevelRng {
+    fn clone(&self) -> Self {
+        let mut rng = ChaCha12Rng::from_seed(self.0.get_seed());
+        rng.set_word_pos(self.0.get_word_pos());
+        Self(rng)
+    }
+}
+
+/// Private work in progress from [`HnswSnapshot::begin_batch`].
+///
+/// Drop to abort. The first insertion error discards all pending changes,
+/// including previously successful inserts.
+#[derive(Debug)]
+pub struct HnswBatch {
+    pending: Option<HnswIndex>,
 }
 
 /// Builds owned hits from layer-0 search candidates.
@@ -137,23 +171,35 @@ impl HnswIndex {
     /// has no entry point ([`HnswIndex::entry_point`] is `None`).
     pub fn new(config: Config) -> Result<Self> {
         let config = config.validate()?;
-        Ok(Self {
+        Ok(Self::from_snapshot(HnswSnapshot {
             config,
             graph: Graph::new(),
-            vector_data: Vec::new(),
-            vector_offsets: Vec::new(),
-            external_to_internal: HashMap::new(),
+            external_to_internal: RedBlackTreeMapSync::new_sync(),
             entry_point: None,
             entry_level: 0,
-            visited: VisitedList::new(),
-            rng: config
-                .rng_seed
-                .map_or_else(rand::make_rng, StdRng::seed_from_u64),
+            rng: LevelRng(
+                config
+                    .rng_seed
+                    .map_or_else(rand::make_rng, ChaCha12Rng::seed_from_u64),
+            ),
+        }))
+    }
+
+    fn from_snapshot(state: HnswSnapshot) -> Self {
+        Self {
+            visited: VisitedList::for_batch(state.len()),
+            state,
             #[cfg(test)]
             fail_insert_after_append: false,
             #[cfg(test)]
-            fail_insert_after_first_link: false,
-        })
+            fail_after_prune: false,
+        }
+    }
+
+    /// Captures an owned, searchable version in O(1), without copying search scratch.
+    #[must_use]
+    pub fn snapshot(&self) -> HnswSnapshot {
+        self.state.clone()
     }
 
     /// Construction and search parameters captured at [`HnswIndex::new`].
@@ -163,7 +209,7 @@ impl HnswIndex {
     /// pruning cannot be retargeted mid-build.
     #[must_use]
     pub fn config(&self) -> Config {
-        self.config
+        self.state.config
     }
 
     /// Sets the layer-0 candidate width used by [`HnswIndex::search`].
@@ -175,7 +221,7 @@ impl HnswIndex {
         if ef_search == 0 {
             return Err(Error::InvalidConfig("ef_search must be greater than zero"));
         }
-        self.config.ef_search = ef_search;
+        self.state.config.ef_search = ef_search;
         Ok(())
     }
 
@@ -184,7 +230,7 @@ impl HnswIndex {
     /// Debug builds assert finiteness and near-unit norm regardless. See
     /// [`Config::check_vectors`].
     pub fn set_check_vectors(&mut self, check_vectors: bool) {
-        self.config.check_vectors = check_vectors;
+        self.state.config.check_vectors = check_vectors;
     }
 
     /// Sets the random-level stop probability used by later [`HnswIndex::insert`]
@@ -195,7 +241,7 @@ impl HnswIndex {
                 "level_mult must be finite and between zero and one",
             ));
         }
-        self.config.level_mult = level_mult;
+        self.state.config.level_mult = level_mult;
         Ok(())
     }
 
@@ -221,47 +267,43 @@ impl HnswIndex {
     /// insert returns [`Error::CapacityExceeded`]. Index [`u32::MAX`] is
     /// unused so [`Graph::node_count`] and the on-disk header stay exact.
     pub fn insert(&mut self, id: ExternalId, vector: &[f32]) -> Result<()> {
-        self.check_vector(vector)?;
-        if self.external_to_internal.contains_key(&id) {
-            return Err(Error::DuplicateExternalId(id));
+        self.state.check_vector(vector)?;
+        let mut rollback = InsertRollback::capture(self);
+        if let Err(error) = self.insert_validated(id, vector, Some(&mut rollback)) {
+            rollback.restore(self);
+            return Err(error);
         }
-
-        if Graph::node_len_at_u32_cap(self.graph.node_data.len()) {
-            return Err(Error::CapacityExceeded("node count"));
-        }
-        let node_index = Graph::node_index_from_len(self.graph.node_data.len());
-        let vector_offset = u32::try_from(self.vector_data.len())
-            .map_err(|_| Error::CapacityExceeded("vector data"))?;
-        self.vector_data
-            .len()
-            .checked_add(vector.len())
-            .and_then(|length| u32::try_from(length).ok())
-            .ok_or(Error::CapacityExceeded("vector data"))?;
-
-        let level = random_level(&mut self.rng, self.config.max_level, self.config.level_mult);
-        let mut rollback = InsertRollback::capture(self, id);
-        match self.insert_committed(id, vector, node_index, level, vector_offset, &mut rollback) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                rollback.restore(self);
-                Err(error)
-            }
-        }
+        Ok(())
     }
 
-    fn insert_committed(
+    // A batch discards the entire unpublished branch on error. Only the
+    // mutable single-insert API needs an undo log for existing links.
+    fn insert_validated(
         &mut self,
         id: ExternalId,
         vector: &[f32],
-        node_index: NodeIndex,
-        level: u8,
-        vector_offset: u32,
-        rollback: &mut InsertRollback,
+        mut rollback: Option<&mut InsertRollback>,
     ) -> Result<()> {
-        self.vector_data.extend_from_slice(vector);
-        self.vector_offsets.push(vector_offset);
-        self.graph
-            .insert_node(node_index, id, level, vector_offset)?;
+        if self.state.external_to_internal.contains_key(&id) {
+            return Err(Error::DuplicateExternalId(id));
+        }
+
+        let node_index = self.state.graph.node_count();
+        if Graph::node_len_at_u32_cap(self.len()) {
+            return Err(Error::CapacityExceeded("node count"));
+        }
+        let dim = u32::from(self.state.config.dim);
+        let vector_end = (node_index + 1)
+            .checked_mul(dim)
+            .ok_or(Error::CapacityExceeded("vector data"))?;
+        let level = random_level(
+            &mut self.state.rng.0,
+            self.state.config.max_level,
+            self.state.config.level_mult,
+        );
+        self.state
+            .graph
+            .insert_node(node_index, id, level, vector_end - dim, vector)?;
 
         #[cfg(test)]
         if self.fail_insert_after_append {
@@ -269,13 +311,13 @@ impl HnswIndex {
             return Err(Error::InvalidNode(node_index));
         }
 
-        let Some(mut entry_point) = self.entry_point else {
-            self.external_to_internal.insert(id, node_index);
-            self.entry_point = Some(node_index);
-            self.entry_level = level;
+        let Some(mut entry_point) = self.state.entry_point else {
+            self.state.external_to_internal.insert_mut(id, node_index);
+            self.state.entry_point = Some(node_index);
+            self.state.entry_level = level;
             return Ok(());
         };
-        let previous_entry_level = self.entry_level;
+        let previous_entry_level = self.state.entry_level;
 
         let mut current_level = previous_entry_level;
         while current_level > level {
@@ -294,7 +336,7 @@ impl HnswIndex {
                 current_level,
                 required_entry_level,
                 vector,
-                rollback,
+                rollback.as_deref_mut(),
             )?;
             if current_level == 0 {
                 break;
@@ -302,45 +344,29 @@ impl HnswIndex {
             current_level -= 1;
         }
 
-        self.external_to_internal.insert(id, node_index);
+        self.state.external_to_internal.insert_mut(id, node_index);
         if level > previous_entry_level {
-            self.entry_point = Some(node_index);
-            self.entry_level = level;
+            self.state.entry_point = Some(node_index);
+            self.state.entry_level = level;
         }
         Ok(())
     }
 
-    /// Searches for at most `k` nearest neighbors to a normalized query vector.
-    ///
-    /// Layer 0 uses a candidate width of `max(ef_search, k)`, matching HNSW /
-    /// hnswlib, so asking for more hits than [`Config::ef_search`] still
-    /// returns up to `k` results when the graph contains them. Call
-    /// [`HnswIndex::search_with_ef`] to override the stored width for one query.
-    /// Query vectors are checked the same way as [`HnswIndex::insert`].
+    /// Searches for at most `k` neighbors, using `max(ef_search, k)` candidates.
+    /// See [`HnswSnapshot::search`] for query validation and ranking.
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<SearchHit>> {
-        self.search_with_ef(query, k, self.config.ef_search)
+        self.state.search(query, k)
     }
 
-    /// Searches using an explicit layer-0 candidate width.
-    ///
-    /// The search width is `max(ef, k)`. The stored [`Config::ef_search`] is
-    /// unchanged; use [`HnswIndex::set_ef_search`] to persist a new default.
+    /// Overrides the stored query width for one search, using `max(ef, k)`.
     pub fn search_with_ef(&self, query: &[f32], k: usize, ef: u16) -> Result<Vec<SearchHit>> {
-        self.check_vector(query)?;
-        let store = self.vector_store();
-        let candidates = search_knn(
-            &self.graph,
-            &store,
-            query,
-            k,
-            ef,
-            self.entry_point,
-            self.entry_level,
-        )?;
-        Ok(hits_from_candidates(&self.graph, candidates))
+        self.state.search_with_ef(query, k, ef)
     }
 
-    /// Inserts a batch and assigns dense external IDs starting at zero.
+    /// Inserts vectors sequentially and assigns dense external IDs starting at zero.
+    ///
+    /// For atomic publication with caller-supplied IDs, use [`Self::snapshot`]
+    /// and [`HnswSnapshot::begin_batch`].
     ///
     /// This is a convenience for an **empty** index. The `i`th vector is
     /// inserted as ID `i`, so IDs are always `0..vectors.len()`. A second
@@ -392,13 +418,221 @@ impl HnswIndex {
     /// Number of inserted vectors.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.graph.node_data.len()
+        self.state.graph.node_count() as usize
     }
 
     /// `true` when no vectors have been inserted.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.graph.node_data.is_empty()
+        self.len() == 0
+    }
+
+    /// Internal index of the graph entry point, if the index is non-empty.
+    ///
+    /// `None` on an empty index. The first insert becomes the entry; a later
+    /// insert replaces it only when assigned a strictly higher level.
+    #[must_use]
+    pub fn entry_point(&self) -> Option<NodeIndex> {
+        self.state.entry_point
+    }
+
+    /// Assigned level of [`Self::entry_point`].
+    ///
+    /// `0` when the index is empty (`entry_point` is `None`).
+    #[must_use]
+    pub fn entry_level(&self) -> u8 {
+        self.state.entry_level
+    }
+
+    /// Read-only view of this version of the graph.
+    #[must_use]
+    pub fn graph(&self) -> &Graph {
+        &self.state.graph
+    }
+
+    /// Number of allocated layers in the construction graph.
+    #[must_use]
+    pub fn layer_count(&self) -> u8 {
+        self.state.graph.layer_count()
+    }
+
+    /// Metadata for a dense internal node, if it exists.
+    #[must_use]
+    pub fn node(&self, node_index: NodeIndex) -> Option<NodeMeta> {
+        self.state.graph.node(node_index)
+    }
+
+    /// Outgoing neighbors of `node_index` at `level`.
+    #[must_use]
+    pub fn edges(&self, level: u8, node_index: NodeIndex) -> &[NodeIndex] {
+        self.state.graph.edges(level, node_index)
+    }
+
+    /// Whether a directed edge exists from `source` to `destination` at `level`.
+    #[must_use]
+    pub fn has_edge(&self, level: u8, source: NodeIndex, destination: NodeIndex) -> bool {
+        self.state.graph.has_edge(level, source, destination)
+    }
+
+    /// Outgoing degree of `node_index` at `level`.
+    #[must_use]
+    pub fn degree(&self, level: u8, node_index: NodeIndex) -> usize {
+        self.state.graph.edges(level, node_index).len()
+    }
+
+    fn search_from_entry(
+        &mut self,
+        entry_point: NodeIndex,
+        level: u8,
+        vector: &[f32],
+        ef: u32,
+        excluded: Option<NodeIndex>,
+    ) -> Result<SearchResult> {
+        search_layer_excluding(
+            &self.state.graph,
+            entry_point,
+            level,
+            vector,
+            ef,
+            excluded,
+            &mut self.visited,
+        )
+    }
+
+    fn insert_layer(
+        &mut self,
+        entry_point: NodeIndex,
+        node_index: NodeIndex,
+        level: u8,
+        required_entry_level: u8,
+        vector: &[f32],
+        mut rollback: Option<&mut InsertRollback>,
+    ) -> Result<NodeIndex> {
+        let max_neighbors = usize::from(self.state.config.new_node_neighbors(level));
+        let candidates = self
+            .search_from_entry(
+                entry_point,
+                level,
+                vector,
+                u32::from(self.state.config.ef_construction),
+                Some(node_index),
+            )?
+            .candidates;
+        let selected = select_neighbors_heuristic(&self.state.graph, &candidates, max_neighbors);
+        for candidate in selected {
+            if let Some(log) = &mut rollback {
+                log.record(&self.state.graph, level, candidate.node_index);
+            }
+            self.state
+                .graph
+                .add_bidirectional_edge(level, node_index, candidate.node_index)?;
+            self.prune_neighbors(level, candidate.node_index)?;
+        }
+        Ok(select_entry_point_for_level(
+            &self.state.graph,
+            &candidates,
+            entry_point,
+            required_entry_level,
+        ))
+    }
+
+    fn prune_neighbors(&mut self, level: u8, node_index: NodeIndex) -> Result<()> {
+        let max_degree = self.state.config.max_degree(level);
+        let neighbors = self.state.graph.edges(level, node_index);
+        // Never shrink to empty: `m == 0` is rejected, but a zero cap would
+        // otherwise wipe an upper-layer reverse list after adding one edge.
+        if max_degree == 0 || neighbors.len() <= max_degree {
+            return Ok(());
+        }
+
+        let query = self.state.graph.vector(node_index);
+        let scored = neighbors
+            .iter()
+            .copied()
+            .map(|neighbor| Candidate {
+                node_index: neighbor,
+                distance: cosine_distance_unchecked(self.state.graph.vector(neighbor), query),
+            })
+            .collect::<Vec<_>>();
+        let kept = select_neighbors_heuristic(&self.state.graph, &scored, max_degree)
+            .into_iter()
+            .map(|candidate| candidate.node_index);
+        self.state.graph.set_edges(level, node_index, kept)?;
+        #[cfg(test)]
+        if self.fail_after_prune {
+            self.fail_after_prune = false;
+            return Err(Error::InvalidNode(node_index));
+        }
+        Ok(())
+    }
+}
+
+impl HnswSnapshot {
+    /// Starts an independent branch. Finishing it leaves the base unchanged.
+    ///
+    /// ```
+    /// # use bifrost::{Config, HnswIndex};
+    /// let mut index = HnswIndex::new(Config { dim: 2, ..Config::default() })?;
+    /// index.insert(7, &[1.0, 0.0])?;
+    /// let before = index.snapshot();
+    /// let mut batch = before.begin_batch();
+    /// batch.insert(1001, &[0.0, 1.0])?;
+    /// batch.insert(1002, &[-1.0, 0.0])?;
+    /// let after = batch.finish()?;
+    /// assert_eq!(before.search(&[0.0, 1.0], 1)?[0].id, 7);
+    /// assert_eq!(after.search(&[0.0, 1.0], 1)?[0].id, 1001);
+    /// # Ok::<(), bifrost::Error>(())
+    /// ```
+    #[must_use]
+    pub fn begin_batch(&self) -> HnswBatch {
+        HnswBatch {
+            pending: Some(HnswIndex::from_snapshot(self.clone())),
+        }
+    }
+
+    /// The parameters at capture time.
+    #[must_use]
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    /// Searches for at most `k` nearest neighbors to a normalized query vector.
+    ///
+    /// Layer 0 uses a candidate width of `max(ef_search, k)`, matching HNSW /
+    /// hnswlib, so asking for more hits than [`Config::ef_search`] still
+    /// returns up to `k` results when the graph contains them. Call
+    /// [`HnswSnapshot::search_with_ef`] to override the stored width for one query.
+    /// Query validation uses the captured [`Config::check_vectors`] setting.
+    pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<SearchHit>> {
+        self.search_with_ef(query, k, self.config.ef_search)
+    }
+
+    /// Searches using an explicit layer-0 candidate width.
+    ///
+    /// The search width is `max(ef, k)`. The captured [`Config::ef_search`] is unchanged.
+    pub fn search_with_ef(&self, query: &[f32], k: usize, ef: u16) -> Result<Vec<SearchHit>> {
+        self.check_vector(query)?;
+        let candidates = search_knn(
+            &self.graph,
+            query,
+            k,
+            ef,
+            self.entry_point,
+            self.entry_level,
+        )?;
+        Ok(hits_from_candidates(&self.graph, candidates))
+    }
+
+    /// Number of inserted vectors.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.graph.node_count() as usize
+    }
+
+    /// `true` when no vectors have been inserted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Internal index of the graph entry point, if the index is non-empty.
@@ -410,7 +644,7 @@ impl HnswIndex {
         self.entry_point
     }
 
-    /// Assigned level of [`HnswIndex::entry_point`].
+    /// Assigned level of [`Self::entry_point`].
     ///
     /// `0` when the index is empty (`entry_point` is `None`).
     #[must_use]
@@ -418,11 +652,7 @@ impl HnswIndex {
         self.entry_level
     }
 
-    /// Read-only view of the construction graph.
-    ///
-    /// The returned reference cannot replace the graph stored on this index.
-    /// [`Graph`] mutation methods are crate-private, so external callers cannot
-    /// desync adjacency from the vector store.
+    /// Read-only view of this version of the graph.
     #[must_use]
     pub fn graph(&self) -> &Graph {
         &self.graph
@@ -473,156 +703,69 @@ impl HnswIndex {
         self.check_dimension(vector)?;
         crate::vector::validate_input_vector(vector, self.config.check_vectors)
     }
+}
 
-    pub(crate) fn vector_store(&self) -> VectorStore<'_> {
-        VectorStore {
-            data: &self.vector_data,
-            offsets: &self.vector_offsets,
-            dim: self.config.dim,
-        }
+impl HnswBatch {
+    /// Stages a caller-chosen ID. Batch inserts always check dimensions,
+    /// finiteness and unit norm, even if [`Config::check_vectors`] is off.
+    /// Any error aborts the whole batch. Retry from the base snapshot.
+    pub fn insert(&mut self, id: ExternalId, vector: &[f32]) -> Result<()> {
+        // Restore the handle only on success. Every early return discards
+        // even the previously successful inserts.
+        let mut pending = self.pending.take().ok_or(Error::BatchAborted)?;
+        pending.state.check_dimension(vector)?;
+        crate::vector::check_normalized_vector(vector)?;
+        pending.insert_validated(id, vector, None)?;
+        self.pending = Some(pending);
+        Ok(())
     }
 
-    fn search_from_entry(
-        &mut self,
-        entry_point: NodeIndex,
-        level: u8,
-        vector: &[f32],
-        ef: u32,
-        excluded: Option<NodeIndex>,
-    ) -> Result<SearchResult> {
-        let store = VectorStore {
-            data: &self.vector_data,
-            offsets: &self.vector_offsets,
-            dim: self.config.dim,
-        };
-        search_layer_excluding(
-            &self.graph,
-            &store,
-            entry_point,
-            level,
-            vector,
-            ef,
-            excluded,
-            &mut self.visited,
-        )
-    }
-
-    fn insert_layer(
-        &mut self,
-        entry_point: NodeIndex,
-        node_index: NodeIndex,
-        level: u8,
-        required_entry_level: u8,
-        vector: &[f32],
-        rollback: &mut InsertRollback,
-    ) -> Result<NodeIndex> {
-        let max_neighbors = usize::from(self.config.new_node_neighbors(level));
-        let candidates = self
-            .search_from_entry(
-                entry_point,
-                level,
-                vector,
-                u32::from(self.config.ef_construction),
-                Some(node_index),
-            )?
-            .candidates;
-        let selected = {
-            let store = self.vector_store();
-            select_neighbors_heuristic(&store, &candidates, max_neighbors)
-        };
-        for candidate in selected {
-            rollback.record(&self.graph, level, node_index);
-            rollback.record(&self.graph, level, candidate.node_index);
-            self.graph
-                .add_bidirectional_edge(level, node_index, candidate.node_index)?;
-            self.prune_neighbors(level, candidate.node_index)?;
-            #[cfg(test)]
-            if self.fail_insert_after_first_link {
-                self.fail_insert_after_first_link = false;
-                return Err(Error::InvalidNode(candidate.node_index));
-            }
-        }
-        Ok(select_entry_point_for_level(
-            &self.graph,
-            &candidates,
-            entry_point,
-            required_entry_level,
-        ))
-    }
-
-    fn prune_neighbors(&mut self, level: u8, node_index: NodeIndex) -> Result<()> {
-        let max_degree = self.config.max_degree(level);
-        let neighbors = self.graph.edges(level, node_index);
-        // Never shrink to empty: `m == 0` is rejected, but a zero cap would
-        // otherwise wipe an upper-layer reverse list after adding one edge.
-        if max_degree == 0 || neighbors.len() <= max_degree {
-            return Ok(());
-        }
-
-        let neighbors = neighbors.to_vec();
-        let store = self.vector_store();
-        let query = store.get(node_index);
-        let scored = neighbors
-            .into_iter()
-            .map(|neighbor| Candidate {
-                node_index: neighbor,
-                distance: cosine_distance_unchecked(store.get(neighbor), query),
-            })
-            .collect::<Vec<_>>();
-        let kept = select_neighbors_heuristic(&store, &scored, max_degree)
-            .into_iter()
-            .map(|candidate| candidate.node_index);
-        self.graph.set_edges(level, node_index, kept)
+    /// Returns the complete candidate snapshot, or [`Error::BatchAborted`]
+    /// after an insertion error. The caller decides when to publish it.
+    pub fn finish(self) -> Result<HnswSnapshot> {
+        self.pending
+            .map(|index| index.state)
+            .ok_or(Error::BatchAborted)
     }
 }
 
-/// Snapshots index state so a failed insert can restore adjacency, storage,
-/// and the external-ID map after the node has already been appended.
+/// Undo only the old lists visited by one insert. Each candidate occurs
+/// once per layer. The ID and entry point change after all fallible work.
 struct InsertRollback {
-    id: ExternalId,
-    vector_len: usize,
     node_count: usize,
     layer_count: u8,
-    entry_point: Option<NodeIndex>,
-    entry_level: u8,
-    previous_edges: HashMap<(u8, NodeIndex), Vec<NodeIndex>>,
+    word_pos: u128,
+    previous_edges: Vec<(u8, NodeIndex, Arc<Vec<NodeIndex>>)>,
 }
 
 impl InsertRollback {
-    fn capture(index: &HnswIndex, id: ExternalId) -> Self {
+    fn capture(index: &HnswIndex) -> Self {
         Self {
-            id,
-            vector_len: index.vector_data.len(),
-            node_count: index.graph.node_data.len(),
-            layer_count: index.graph.layer_count(),
-            entry_point: index.entry_point,
-            entry_level: index.entry_level,
-            previous_edges: HashMap::new(),
+            node_count: index.len(),
+            layer_count: index.layer_count(),
+            word_pos: index.state.rng.0.get_word_pos(),
+            previous_edges: Vec::new(),
         }
     }
 
     fn record(&mut self, graph: &Graph, level: u8, node: NodeIndex) {
-        self.previous_edges
-            .entry((level, node))
-            .or_insert_with(|| graph.edges(level, node).to_vec());
+        if let Some(edges) = graph.edge_list(level, node) {
+            self.previous_edges.push((level, node, Arc::clone(edges)));
+        }
     }
 
     fn restore(self, index: &mut HnswIndex) {
-        for ((level, node), edges) in self.previous_edges {
-            index.graph.replace_edges(level, node, edges);
+        for (level, node, edges) in self.previous_edges {
+            index.state.graph.replace_edges(level, node, edges);
         }
-        if index.graph.node_data.len() > self.node_count {
-            index.graph.pop_last_node(self.layer_count);
+        if index.len() > self.node_count {
+            index.state.graph.pop_last_node(self.layer_count);
         }
-        index.vector_data.truncate(self.vector_len);
-        index.vector_offsets.truncate(self.node_count);
-        index.external_to_internal.remove(&self.id);
-        index.entry_point = self.entry_point;
-        index.entry_level = self.entry_level;
+        index.state.rng.0.set_word_pos(self.word_pos);
     }
 }
 
-fn random_level(rng: &mut StdRng, max_level: u8, level_mult: f64) -> u8 {
+fn random_level(rng: &mut ChaCha12Rng, max_level: u8, level_mult: f64) -> u8 {
     let mut level = 0;
     while level < max_level {
         if rng.random_bool(level_mult) {
@@ -793,7 +936,7 @@ mod tests {
         // Plant distances that a cosine recompute against either stored
         // vector would not produce (self-distance 0, orthogonal 1).
         let hits = hits_from_candidates(
-            &index.graph,
+            index.graph(),
             vec![
                 Candidate {
                     node_index: 0,
@@ -870,7 +1013,7 @@ mod tests {
 
     #[test]
     fn level_multiplier_extremes_are_deterministic() {
-        let mut rng = StdRng::seed_from_u64(1);
+        let mut rng = ChaCha12Rng::seed_from_u64(1);
         assert_eq!(random_level(&mut rng, 8, 0.0), 8);
         assert_eq!(random_level(&mut rng, 8, 1.0), 0);
     }
@@ -1254,7 +1397,7 @@ mod tests {
         entry_point: Option<NodeIndex>,
         entry_level: u8,
         ids: Vec<ExternalId>,
-        mapping: HashMap<ExternalId, NodeIndex>,
+        mapping: RedBlackTreeMapSync<ExternalId, NodeIndex>,
         edges: Vec<(u8, NodeIndex, Vec<NodeIndex>)>,
         vectors: Vec<f32>,
         offsets: Vec<u32>,
@@ -1269,30 +1412,23 @@ mod tests {
             .collect();
         IndexSnapshot {
             len: index.len(),
-            entry_point: index.entry_point,
-            entry_level: index.entry_level,
-            ids: index
-                .graph
-                .node_data
-                .iter()
-                .map(|node| node.external_id)
-                .collect(),
-            mapping: index.external_to_internal.clone(),
+            entry_point: index.state.entry_point,
+            entry_level: index.state.entry_level,
+            ids: index.graph().nodes().map(|node| node.external_id).collect(),
+            mapping: index.state.external_to_internal.clone(),
             edges,
-            vectors: index.vector_data.clone(),
-            offsets: index.vector_offsets.clone(),
+            vectors: index.graph().vectors().copied().collect(),
+            offsets: index
+                .graph()
+                .nodes()
+                .map(|node| node.vector_offset)
+                .collect(),
         }
     }
 
     fn assert_id_absent(index: &HnswIndex, id: ExternalId) {
-        assert!(!index.external_to_internal.contains_key(&id));
-        assert!(
-            index
-                .graph
-                .node_data
-                .iter()
-                .all(|node| node.external_id != id)
-        );
+        assert!(!index.state.external_to_internal.contains_key(&id));
+        assert!(index.graph().nodes().all(|node| node.external_id != id));
         let hits = index.search(&[1.0, 0.0], index.len().max(1)).unwrap();
         assert!(hits.iter().all(|hit| hit.id != id));
     }
@@ -1306,8 +1442,8 @@ mod tests {
             Err(Error::InvalidNode(_))
         ));
         assert!(index.is_empty());
-        assert!(index.entry_point.is_none());
-        assert!(index.external_to_internal.is_empty());
+        assert!(index.state.entry_point.is_none());
+        assert!(index.state.external_to_internal.is_empty());
         index.insert(1, &[1.0, 0.0]).unwrap();
         assert_eq!(index.search(&[1.0, 0.0], 1).unwrap()[0].id, 1);
     }
@@ -1337,25 +1473,19 @@ mod tests {
         let mut index = HnswIndex::new(config(2)).unwrap();
         index.insert(0, &[1.0, 0.0]).unwrap();
         let before = snapshot(&index);
-        index.entry_point = Some(99);
+        index.state.entry_point = Some(99);
         assert!(matches!(
             index.insert(1, &[0.0, 1.0]),
             Err(Error::InvalidNode(99))
         ));
         assert_eq!(index.len(), before.len);
-        assert_eq!(index.vector_data, before.vectors);
-        assert_eq!(index.external_to_internal, before.mapping);
-        assert!(!index.external_to_internal.contains_key(&1));
-        assert!(
-            index
-                .graph
-                .node_data
-                .iter()
-                .all(|node| node.external_id != 1)
-        );
-        assert_eq!(index.entry_point, Some(99));
+        assert!(index.graph().vectors().copied().eq(before.vectors));
+        assert_eq!(index.state.external_to_internal, before.mapping);
+        assert!(!index.state.external_to_internal.contains_key(&1));
+        assert!(index.graph().nodes().all(|node| node.external_id != 1));
+        assert_eq!(index.state.entry_point, Some(99));
 
-        index.entry_point = before.entry_point;
+        index.state.entry_point = before.entry_point;
         index.insert(1, &[0.0, 1.0]).unwrap();
         assert_eq!(index.search(&[0.0, 1.0], 1).unwrap()[0].id, 1);
     }
@@ -1364,29 +1494,125 @@ mod tests {
     fn failed_insert_after_prune_restores_adjacency() {
         let mut index = heuristic_index();
         index.insert(0, &unit_at(0.0)).unwrap();
-        index.insert(1, &unit_at(5.0)).unwrap();
-        index.insert(2, &unit_at(6.0)).unwrap();
-        index.insert(3, &unit_at(7.0)).unwrap();
-        index.insert(4, &unit_at(8.0)).unwrap();
+        index.insert(1, &unit_at(80.0)).unwrap();
+        index.insert(2, &unit_at(-80.0)).unwrap();
+        index.insert(3, &unit_at(30.0)).unwrap();
+        index.insert(4, &unit_at(-30.0)).unwrap();
         let before = snapshot(&index);
 
-        index.fail_insert_after_first_link = true;
+        assert_eq!(index.degree(0, 0), index.config().max_degree(0));
+        index.fail_after_prune = true;
         assert!(matches!(
-            index.insert(9, &unit_at(-30.0)),
+            index.insert(9, &unit_at(10.0)),
             Err(Error::InvalidNode(_))
         ));
         assert_eq!(snapshot(&index), before);
         assert_id_absent(&index, 9);
 
-        index.insert(9, &unit_at(-30.0)).unwrap();
+        index.insert(9, &unit_at(10.0)).unwrap();
         assert!(
             index
-                .search(&unit_at(-30.0), 1)
+                .search(&unit_at(10.0), 1)
                 .unwrap()
                 .iter()
                 .any(|hit| hit.id == 9)
         );
         assert!(index.degree(0, 0) <= index.config().max_degree(0));
+    }
+
+    #[test]
+    fn failure_after_reverse_prune_aborts_the_entire_branch() {
+        let mut index = heuristic_index();
+        for (id, angle) in [0.0, 80.0, -80.0, 30.0].into_iter().enumerate() {
+            index.insert(id as u32, &unit_at(angle)).unwrap();
+        }
+        let base = index.snapshot();
+        let before = snapshot(&index);
+        let mut batch = base.begin_batch();
+        batch.insert(4, &unit_at(-30.0)).unwrap();
+        let pending = batch.pending.as_mut().unwrap();
+        assert_eq!(pending.degree(0, 0), pending.config().max_degree(0));
+        pending.fail_after_prune = true;
+        assert!(matches!(
+            batch.insert(9, &unit_at(10.0)),
+            Err(Error::InvalidNode(_))
+        ));
+        assert!(matches!(batch.finish(), Err(Error::BatchAborted)));
+        assert_eq!(snapshot(&HnswIndex::from_snapshot(base.clone())), before);
+
+        let mut retry = base.begin_batch();
+        for (id, angle) in [(4, -30.0), (9, 10.0)] {
+            retry.insert(id, &unit_at(angle)).unwrap();
+            index.insert(id, &unit_at(angle)).unwrap();
+        }
+        assert_eq!(
+            snapshot(&HnswIndex::from_snapshot(retry.finish().unwrap())),
+            snapshot(&index)
+        );
+    }
+
+    #[test]
+    fn snapshots_and_batches_reuse_old_allocations() {
+        let mut index = HnswIndex::new(Config {
+            m: 4,
+            level_mult: 0.5,
+            ..config(8)
+        })
+        .unwrap();
+        for id in 0..257 {
+            index
+                .insert(id, &deterministic_unit_vector(id as usize, 8))
+                .unwrap();
+        }
+        let base = index.snapshot();
+        let mut batch = base.begin_batch();
+        let pending = &batch.pending.as_ref().unwrap().state;
+        assert!(
+            base.external_to_internal
+                .ptr_eq(&index.state.external_to_internal)
+        );
+        assert!(
+            base.external_to_internal
+                .ptr_eq(&pending.external_to_internal)
+        );
+        for node in 0..base.graph.node_count() {
+            assert!(std::ptr::eq(
+                index.graph().edge_list(0, node).unwrap(),
+                pending.graph.edge_list(0, node).unwrap(),
+            ));
+        }
+
+        batch
+            .insert(9000, &deterministic_unit_vector(257, 8))
+            .unwrap();
+        let after = batch.finish().unwrap();
+        let mut shared_lists = 0;
+        let mut detached_lists = 0;
+        for node in 0..base.graph.node_count() {
+            assert!(std::ptr::eq(
+                base.graph.vector(node),
+                after.graph.vector(node)
+            ));
+            assert!(std::ptr::eq(
+                base.external_to_internal.get(&node).unwrap(),
+                after.external_to_internal.get(&node).unwrap(),
+            ));
+            for level in 0..=base.node(node).unwrap().level {
+                let old = base.graph.edge_list(level, node).unwrap();
+                let new = after.graph.edge_list(level, node).unwrap();
+                if Arc::ptr_eq(old, new) {
+                    shared_lists += 1;
+                } else {
+                    detached_lists += 1;
+                }
+            }
+        }
+        let top = after.node(257).unwrap().level;
+        let max_touched: usize = (0..=top)
+            .map(|level| usize::from(base.config.new_node_neighbors(level)))
+            .sum();
+        assert!(detached_lists > 0 && detached_lists <= max_touched);
+        assert!(shared_lists > detached_lists);
     }
 
     #[test]
@@ -1396,7 +1622,7 @@ mod tests {
         index.insert(1, &[0.0, 1.0]).unwrap();
         let before = snapshot(&index);
 
-        index.graph.fail_next_add_edge_from(0);
+        index.state.graph.fail_next_add_edge_from(0);
         assert!(matches!(
             index.insert(2, &unit_diagonal()),
             Err(Error::InvalidNode(0))

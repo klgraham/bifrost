@@ -86,6 +86,42 @@ same failures. The flag is not stored in `.hnsw` snapshots. Call
 `ef_search = 100`, `max_level = 16`, `level_mult = 1 - 1/m` (`0.9375` when
 `m = 16`), no `rng_seed`, and `check_vectors = false`.
 
+## In-memory snapshots and atomic inserts
+
+Use `snapshot()` to keep serving one graph while you prepare another. Capturing
+or cloning a snapshot takes constant time. Readers can take owned clones across
+threads and keep them after the original writer drops.
+
+```rust
+use bifrost::{Config, HnswIndex};
+
+fn main() -> bifrost::Result<()> {
+    let mut index = HnswIndex::new(Config { dim: 2, ..Config::default() })?;
+    index.insert(7, &[1.0, 0.0])?;
+    let before = index.snapshot();
+    let mut batch = before.begin_batch();
+    batch.insert(1001, &[0.0, 1.0])?;
+    batch.insert(1002, &[-1.0, 0.0])?;
+    let after = batch.finish()?;
+
+    assert_eq!(before.search(&[0.0, 1.0], 1)?[0].id, 7);
+    assert_eq!(after.search(&[0.0, 1.0], 1)?[0].id, 1001);
+    Ok(())
+}
+```
+
+Your application decides when to publish `after`. If its commit fails, drop
+the candidate. The original index and `before` stay unchanged. Start the next
+batch on whichever snapshot you publish.
+
+Batch inserts always check dimensions, finiteness and unit norm. A duplicate
+ID or any other insertion error aborts the whole batch. Later inserts and
+`finish()` return `Error::BatchAborted`. Start over from `before` to retry
+every new ID. Dropping an unfinished batch also discards all its inserts.
+
+See [snapshot storage and measurements](docs/snapshots.md) for the cost of
+keeping an old reader and the effect on search latency.
+
 ## Persistence
 
 `HnswIndex::save` writes a version-3 `.hnsw` snapshot. `load_file` and
