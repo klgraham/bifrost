@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use rpds::VectorSync;
 
@@ -32,7 +32,7 @@ pub struct NodeMeta {
 
 // The persistent vector shares individual nodes. Detaching a node copies
 // only metadata and handles, including one handle per occupied layer.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Node {
     meta: NodeMeta,
     vector: Arc<[f32]>,
@@ -50,12 +50,22 @@ struct Node {
 /// (a reverse-edge failure undoes the forward write), then reverse links are
 /// pruned on the neighbor only, so a dropped `A → B` edge can leave `B → A`
 /// in place.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Graph {
     nodes: VectorSync<Node>,
     layer_count: u8,
     #[cfg(test)]
     fail_add_edge_from: Option<NodeIndex>,
+}
+
+// Nodes contain caller embeddings. Keep diagnostics bounded and omit the payload.
+impl fmt::Debug for Graph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Graph")
+            .field("node_count", &self.node_count())
+            .field("layer_count", &self.layer_count())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]

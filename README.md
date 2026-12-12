@@ -114,7 +114,7 @@ batch on whichever snapshot you publish.
 
 Batch inserts always check dimensions, finiteness and unit norm. A duplicate
 ID or any other insertion error aborts the whole batch. Later inserts and
-`finish()` return `Error::BatchAborted`. Start over from `before` to retry
+`finish()` return the first insertion error. Start over from `before` to retry
 every new ID. Dropping an unfinished batch also discards all its inserts.
 
 See [snapshot storage and measurements](docs/snapshots.md) for the cost of

@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
 
 use chacha20::ChaCha12Rng;
 use rand::{RngExt, SeedableRng};
@@ -101,7 +101,7 @@ pub struct HnswIndex {
 /// Clones share the graph and ID map in O(1). A snapshot is `Send + Sync` and
 /// remains searchable after the writer changes or drops. Each branch starts
 /// with the captured configuration, entry point and random-level generator.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HnswSnapshot {
     config: Config,
     graph: Graph,
@@ -109,6 +109,17 @@ pub struct HnswSnapshot {
     entry_point: Option<NodeIndex>,
     entry_level: u8,
     rng: LevelRng,
+}
+
+impl fmt::Debug for HnswSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HnswSnapshot")
+            .field("config", &self.config)
+            .field("graph", &self.graph)
+            .field("entry_point", &self.entry_point)
+            .field("entry_level", &self.entry_level)
+            .finish_non_exhaustive()
+    }
 }
 
 // The same ChaCha12 stream as rand 0.10's StdRng, with a seekable cursor.
@@ -130,7 +141,7 @@ impl Clone for LevelRng {
 /// including previously successful inserts.
 #[derive(Debug)]
 pub struct HnswBatch {
-    pending: Option<HnswIndex>,
+    pending: Result<HnswIndex>,
 }
 
 /// Builds owned hits from layer-0 search candidates.
@@ -171,7 +182,7 @@ impl HnswIndex {
     /// has no entry point ([`HnswIndex::entry_point`] is `None`).
     pub fn new(config: Config) -> Result<Self> {
         let config = config.validate()?;
-        Ok(Self::from_snapshot(HnswSnapshot {
+        let state = HnswSnapshot {
             config,
             graph: Graph::new(),
             external_to_internal: RedBlackTreeMapSync::new_sync(),
@@ -182,12 +193,13 @@ impl HnswIndex {
                     .rng_seed
                     .map_or_else(rand::make_rng, ChaCha12Rng::seed_from_u64),
             ),
-        }))
+        };
+        Ok(Self::from_snapshot(state, VisitedList::new()))
     }
 
-    fn from_snapshot(state: HnswSnapshot) -> Self {
+    fn from_snapshot(state: HnswSnapshot, visited: VisitedList) -> Self {
         Self {
-            visited: VisitedList::for_batch(state.len()),
+            visited,
             state,
             #[cfg(test)]
             fail_insert_after_append: false,
@@ -586,7 +598,10 @@ impl HnswSnapshot {
     #[must_use]
     pub fn begin_batch(&self) -> HnswBatch {
         HnswBatch {
-            pending: Some(HnswIndex::from_snapshot(self.clone())),
+            pending: Ok(HnswIndex::from_snapshot(
+                self.clone(),
+                VisitedList::for_batch(),
+            )),
         }
     }
 
@@ -708,24 +723,51 @@ impl HnswSnapshot {
 impl HnswBatch {
     /// Stages a caller-chosen ID. Batch inserts always check dimensions,
     /// finiteness and unit norm, even if [`Config::check_vectors`] is off.
-    /// Any error aborts the whole batch. Retry from the base snapshot.
+    /// Any error aborts the whole batch. Later calls return that first
+    /// error without attempting another insert. Retry from the base snapshot.
     pub fn insert(&mut self, id: ExternalId, vector: &[f32]) -> Result<()> {
-        // Restore the handle only on success. Every early return discards
-        // even the previously successful inserts.
-        let mut pending = self.pending.take().ok_or(Error::BatchAborted)?;
-        pending.state.check_dimension(vector)?;
-        crate::vector::check_normalized_vector(vector)?;
-        pending.insert_validated(id, vector, None)?;
-        self.pending = Some(pending);
-        Ok(())
+        if let Ok(index) = &mut self.pending {
+            let result = index
+                .state
+                .check_dimension(vector)
+                .and_then(|()| crate::vector::check_normalized_vector(vector))
+                .and_then(|()| index.insert_validated(id, vector, None));
+            if let Err(error) = result {
+                // Discard the entire branch before reporting the failure.
+                self.pending = Err(error);
+            }
+        }
+        self.pending
+            .as_ref()
+            .map(|_| ())
+            .map_err(repeat_insert_error)
     }
 
-    /// Returns the complete candidate snapshot, or [`Error::BatchAborted`]
-    /// after an insertion error. The caller decides when to publish it.
+    /// Returns the complete candidate snapshot or the first insertion error.
+    /// The caller decides when to publish a successful candidate.
     pub fn finish(self) -> Result<HnswSnapshot> {
-        self.pending
-            .map(|index| index.state)
-            .ok_or(Error::BatchAborted)
+        self.pending.map(|index| index.state)
+    }
+}
+
+// Keep the first error for finish(). Only the in-memory insertion errors
+// need to be reproduced. Error as a whole contains a non-Clone io::Error.
+fn repeat_insert_error(error: &Error) -> Error {
+    match *error {
+        Error::InvalidConfig(reason) => Error::InvalidConfig(reason),
+        Error::DimensionMismatch { expected, actual } => {
+            Error::DimensionMismatch { expected, actual }
+        }
+        Error::InvalidVector(reason) => Error::InvalidVector(reason),
+        Error::DuplicateExternalId(id) => Error::DuplicateExternalId(id),
+        Error::CapacityExceeded(limit) => Error::CapacityExceeded(limit),
+        Error::InvalidNode(node) => Error::InvalidNode(node),
+        Error::InvalidLayer(level) => Error::InvalidLayer(level),
+        Error::InvalidMagic
+        | Error::UnsupportedVersion { .. }
+        | Error::CrcMismatch { .. }
+        | Error::InvalidFile(_)
+        | Error::Io(_) => unreachable!("in-memory inserts perform no file I/O"),
     }
 }
 
@@ -1533,12 +1575,14 @@ mod tests {
         let pending = batch.pending.as_mut().unwrap();
         assert_eq!(pending.degree(0, 0), pending.config().max_degree(0));
         pending.fail_after_prune = true;
-        assert!(matches!(
-            batch.insert(9, &unit_at(10.0)),
-            Err(Error::InvalidNode(_))
-        ));
-        assert!(matches!(batch.finish(), Err(Error::BatchAborted)));
-        assert_eq!(snapshot(&HnswIndex::from_snapshot(base.clone())), before);
+        let Err(Error::InvalidNode(node)) = batch.insert(9, &unit_at(10.0)) else {
+            panic!("expected failure after pruning the reverse list");
+        };
+        assert!(matches!(batch.finish(), Err(Error::InvalidNode(found)) if found == node));
+        assert_eq!(
+            snapshot(&HnswIndex::from_snapshot(base.clone(), VisitedList::new())),
+            before
+        );
 
         let mut retry = base.begin_batch();
         for (id, angle) in [(4, -30.0), (9, 10.0)] {
@@ -1546,7 +1590,10 @@ mod tests {
             index.insert(id, &unit_at(angle)).unwrap();
         }
         assert_eq!(
-            snapshot(&HnswIndex::from_snapshot(retry.finish().unwrap())),
+            snapshot(&HnswIndex::from_snapshot(
+                retry.finish().unwrap(),
+                VisitedList::new()
+            )),
             snapshot(&index)
         );
     }

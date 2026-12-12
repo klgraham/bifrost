@@ -48,6 +48,25 @@ fn topology(snapshot: &HnswSnapshot) -> Topology {
 }
 
 #[test]
+fn graph_diagnostics_omit_embedding_coordinates() {
+    let mut index = writer(0);
+    let coordinate = -std::f32::consts::FRAC_1_SQRT_2;
+    index.insert(17, &[coordinate; 2]).unwrap();
+    let snapshot = index.snapshot();
+    let batch = snapshot.begin_batch();
+    for value in [
+        index.graph() as &dyn std::fmt::Debug,
+        &index,
+        &snapshot,
+        &batch,
+    ] {
+        for diagnostic in [format!("{value:?}"), format!("{value:#?}")] {
+            assert!(!diagnostic.contains(&coordinate.to_string()));
+        }
+    }
+}
+
+#[test]
 fn old_readers_keep_their_topology_and_hits_across_branches() {
     fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<HnswSnapshot>();
@@ -120,16 +139,15 @@ fn aborted_batches_cannot_publish_a_prefix_and_retries_match_fresh_construction(
     ] {
         let mut batch = base.begin_batch();
         batch.insert(37, &vector(37)).unwrap();
-        let error = batch.insert(id, &bad).unwrap_err();
-        match id {
-            38 => assert!(matches!(error, Error::InvalidVector(_))),
-            _ => assert!(matches!(error, Error::DuplicateExternalId(found) if found == id)),
+        let first = batch.insert(id, &bad).unwrap_err();
+        let later = batch.insert(39, &vector(39)).unwrap_err();
+        let final_error = batch.finish().unwrap_err();
+        for error in [first, later, final_error] {
+            match id {
+                38 => assert!(matches!(error, Error::InvalidVector(_))),
+                _ => assert!(matches!(error, Error::DuplicateExternalId(found) if found == id)),
+            }
         }
-        assert!(matches!(
-            batch.insert(39, &vector(39)),
-            Err(Error::BatchAborted)
-        ));
-        assert!(matches!(batch.finish(), Err(Error::BatchAborted)));
     }
 
     let mut wrong_dim = base.begin_batch();
@@ -138,7 +156,13 @@ fn aborted_batches_cannot_publish_a_prefix_and_retries_match_fresh_construction(
         wrong_dim.insert(38, &[1.0]),
         Err(Error::DimensionMismatch { .. })
     ));
-    assert!(matches!(wrong_dim.finish(), Err(Error::BatchAborted)));
+    assert!(matches!(
+        wrong_dim.finish(),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 1
+        })
+    ));
 
     let mut abandoned = base.begin_batch();
     abandoned.insert(37, &vector(37)).unwrap();

@@ -3,9 +3,9 @@
 ## Unreleased
 
 - Add owned `HnswSnapshot` readers and all-or-nothing `HnswBatch` inserts
-  with shared graph storage. Batch inserts always validate vectors. Exhaustive
-  matches on `Error` must handle the new `BatchAborted` variant. The v3 file
-  format is unchanged.
+  with shared graph storage. Batch inserts always validate vectors. A failed
+  batch returns the first insertion error on later calls. The v3 file format
+  is unchanged.
 - Run the verification skill with a standalone Rust tool. Setup and offline
   verification use the pinned Rust toolchain and native build tools.
 - Narrow the crate-root persistence surface (0.x break). `mod serialize` is

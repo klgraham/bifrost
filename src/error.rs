@@ -42,9 +42,6 @@ pub enum Error {
     /// `0..n-1` and is for an empty index; a second `build` or `build` after
     /// `insert(0, …)` fails here. Choose a free ID, or call `insert` to append.
     DuplicateExternalId(u32),
-    /// An earlier [`crate::HnswBatch::insert`] failed. No prefix may be
-    /// published. Begin a fresh batch on the original snapshot.
-    BatchAborted,
     /// An in-memory or on-disk count cannot be stored in `u32`.
     ///
     /// The graph may hold [`u32::MAX`] nodes (`0..=u32::MAX - 1`). A further
@@ -110,7 +107,6 @@ impl fmt::Display for Error {
             }
             Self::InvalidVector(message) => write!(f, "invalid vector: {message}"),
             Self::DuplicateExternalId(id) => write!(f, "duplicate external ID {id}"),
-            Self::BatchAborted => write!(f, "batch aborted by a previous insertion error"),
             Self::CapacityExceeded(what) => write!(f, "{what} exceeds the on-disk u32 capacity"),
             Self::InvalidNode(node) => write!(f, "invalid node index {node}"),
             Self::InvalidLayer(layer) => write!(f, "invalid graph layer {layer}"),

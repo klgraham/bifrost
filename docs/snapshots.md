@@ -20,12 +20,14 @@ branches, so the application also decides how to serialize competing commits.
 - Each node stores a shared vector and a handle per occupied layer. Adding a
   new top layer needs no slots on older nodes. Editing a shared node copies
   its metadata and handles. Only a written list copies its neighbor IDs.
-- A branch resumes the same ChaCha12 stream at the saved word position. Search
-  scratch stays outside the snapshot. A batch starting at 65,536 or more nodes
-  tracks visited nodes in a hash set to avoid initializing a large stamp array.
-- A failed batch discards its private writer. Mutable single inserts retain
-  their own rollback log. The v3 writer streams vectors in node order, so the
-  on-disk offsets and mapped search interface stay the same.
+- A branch resumes the same ChaCha12 stream at the saved word position.
+  Search scratch stays outside the snapshot. A batch marks visited nodes in
+  a bitmap of at most 8 KiB. Once the graph exceeds 65,536 nodes, the batch
+  switches to a hash set so scratch space grows with the nodes visited.
+- A failed batch discards its private writer and returns the first insertion
+  error on subsequent calls. Mutable single inserts retain their own rollback
+  log. The v3 writer streams vectors in node order, so the on-disk offsets and
+  mapped search interface stay the same.
 
 ## Reproduce the workload
 
@@ -65,10 +67,10 @@ consecutive nodes on the first write to any list in that group.
 
 | Base nodes | Batch with reader (ms) | Batch alone (ms) | Old top 10 (µs) | New top 10 with reader (µs) | New top 10 after drop (µs) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,024 | 11.50 | 11.58 | 31.29 | 33.71 | 32.58 |
-| 2,048 | 13.97 | 14.14 | 38.17 | 38.29 | 38.04 |
-| 4,096 | 16.81 | 17.19 | 44.42 | 44.50 | 44.54 |
-| 8,192 | 21.78 | 22.57 | 49.58 | 49.13 | 49.67 |
+| 1,024 | 13.71 | 13.52 | 34.38 | 36.88 | 35.75 |
+| 2,048 | 16.47 | 16.61 | 42.50 | 42.13 | 42.75 |
+| 4,096 | 20.22 | 19.98 | 48.58 | 52.13 | 50.33 |
+| 8,192 | 26.10 | 26.13 | 58.79 | 60.58 | 60.42 |
 
 Batch times are medians of five runs from the first insert through `finish`.
 The control rebuilds an identical base outside the timer and drops all other
@@ -77,9 +79,9 @@ using generator IDs 100,000 through 100,256. A pinned reader holds a snapshot
 without competing for CPU.
 
 Sharing adds indirection to live searches. A separate side-by-side release
-check at 8,192 nodes measured median top-10 latency of 35.2 µs on the original
-mutable layout at `579a3ff` and 50.1 µs on this layout over 1,025 queries.
-Building those indexes took 789 ms and 1,062 ms respectively. The complete
+check at 8,192 nodes measured median top-10 latency of 39.1 µs on the original
+mutable layout at `579a3ff` and 56.0 µs on this layout over 1,025 queries.
+Building those indexes took 871 ms and 1,183 ms respectively. The complete
 v3 files after the 128 mutable inserts matched byte for byte at all four sizes.
 
 ### Retained heap
@@ -97,8 +99,10 @@ have dropped before sampling. Allocator overhead and process RSS are excluded.
 
 The probe asserts zero heap allocation for capture, clone and fork on these
 inputs, and bounds the increase with both versions live at 8,192 nodes.
-To catch temporary copies, a separate guard limits all allocation requests
-from capture through one low-degree insert and finish on a 65,536-node base.
-It measured 2,648 bytes against a 64 KiB budget. The unit test
+To catch temporary copies, a separate guard limits total allocation requests
+from capture through two low-degree inserts and finish to 64 KiB. Starting
+at 65,535 nodes, the batch crossed the bitmap limit on its second insert and
+allocated 12,288 bytes in total. Starting at 65,536 nodes, it used sparse
+marks from the first insert and allocated 3,024 bytes in total. The unit test
 `snapshots_and_batches_reuse_old_allocations` also checks vector and ID-entry
 identity and bounds how many old lists a single insert can detach.

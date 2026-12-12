@@ -31,72 +31,110 @@ impl Ord for Candidate {
     }
 }
 
-/// Generation-stamped visit marks reused across layers of one search or insert.
-///
-/// Incrementing the generation is an O(1) clear. Wrapping back to 0 fills
-/// the stamp buffer and resumes at 1 so stale marks cannot collide.
-#[derive(Default)]
-pub(crate) struct VisitedList {
-    stamps: Vec<u32>,
-    generation: u32,
-    sparse: Option<(usize, HashSet<NodeIndex>)>,
+/// Searches and long-lived writers clear stamps in O(1) by advancing the
+/// generation. Short-lived batch writers use a bitmap of at most 8 KiB,
+/// then switch to sparse marks as soon as the graph outgrows it.
+pub(crate) enum VisitedList {
+    Stamps {
+        stamps: Vec<u32>,
+        generation: u32,
+    },
+    Bitmap {
+        words: Vec<u64>,
+        len: usize,
+    },
+    Sparse {
+        visited: HashSet<NodeIndex>,
+        len: usize,
+    },
 }
 
 impl std::fmt::Debug for VisitedList {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = match self {
+            Self::Stamps { stamps, .. } => stamps.len(),
+            Self::Bitmap { len, .. } | Self::Sparse { len, .. } => *len,
+        };
         formatter
             .debug_struct("VisitedList")
-            .field("len", &self.stamps.len())
-            .field("generation", &self.generation)
+            .field("len", &len)
             .finish()
     }
 }
 
 impl VisitedList {
     pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    // Avoid initializing a graph-sized scratch buffer for a short-lived
-    // branch when its first insert would need more than 256 KiB of stamps.
-    pub(crate) fn for_batch(base_len: usize) -> Self {
-        const MAX_STAMPS: usize = 256 * 1024 / size_of::<u32>();
-        Self {
-            sparse: (base_len >= MAX_STAMPS).then(|| (base_len, HashSet::new())),
-            ..Self::default()
+        Self::Stamps {
+            stamps: Vec::new(),
+            generation: 0,
         }
     }
 
-    /// Grows to `node_count` if needed and starts a new generation.
+    pub(crate) fn for_batch() -> Self {
+        Self::Bitmap {
+            words: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Starts a new layer. The graph may have grown since the previous hop.
     pub(crate) fn prepare(&mut self, node_count: usize) {
-        if let Some((len, visited)) = &mut self.sparse {
-            *len = node_count;
-            visited.clear();
-            return;
-        }
-        if self.stamps.len() < node_count {
-            self.stamps.resize(node_count, 0);
-        }
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.stamps.fill(0);
-            self.generation = 1;
+        match self {
+            Self::Stamps { stamps, generation } => {
+                if stamps.len() < node_count {
+                    stamps.resize(node_count, 0);
+                }
+                *generation = generation.wrapping_add(1);
+                if *generation == 0 {
+                    stamps.fill(0);
+                    *generation = 1;
+                }
+            }
+            Self::Bitmap { .. } if node_count > 65_536 => {
+                *self = Self::Sparse {
+                    visited: HashSet::new(),
+                    len: node_count,
+                };
+            }
+            Self::Bitmap { words, len } => {
+                *len = node_count;
+                let needed = node_count.div_ceil(u64::BITS as usize);
+                if needed > words.len() {
+                    words.resize(needed.next_power_of_two(), 0);
+                }
+                words.fill(0);
+            }
+            Self::Sparse { visited, len } => {
+                *len = node_count;
+                visited.clear();
+            }
         }
     }
 
-    /// Marks `node` as visited for the current generation.
-    ///
-    /// Returns `None` when `node` is outside the stamp buffer (callers skip
-    /// neighbors `>= visited.len()`, the mmap-safety check from loaded search).
-    /// `Some(true)` means the node was already marked this generation.
+    /// Returns whether the node was already seen, or `None` for an invalid
+    /// neighbor. The bitmap's padded bits never represent valid nodes.
     pub(crate) fn mark(&mut self, node: NodeIndex) -> Option<bool> {
-        let Some(slot) = self.stamps.get_mut(node as usize) else {
-            let (len, visited) = self.sparse.as_mut()?;
-            return ((node as usize) < *len).then(|| !visited.insert(node));
-        };
-        let seen = *slot == self.generation;
-        *slot = self.generation;
-        Some(seen)
+        match self {
+            Self::Stamps { stamps, generation } => {
+                let slot = stamps.get_mut(node as usize)?;
+                let seen = *slot == *generation;
+                *slot = *generation;
+                Some(seen)
+            }
+            Self::Bitmap { words, len } => {
+                if node as usize >= *len {
+                    return None;
+                }
+                let word = &mut words[(node / u64::BITS) as usize];
+                let mask = 1_u64 << (node % u64::BITS);
+                let seen = *word & mask != 0;
+                *word |= mask;
+                Some(seen)
+            }
+            Self::Sparse { visited, len } => {
+                ((node as usize) < *len).then(|| !visited.insert(node))
+            }
+        }
     }
 }
 
@@ -506,19 +544,36 @@ mod tests {
         assert_eq!(visited.mark(0), Some(false));
         assert_eq!(visited.mark(1), Some(false));
 
-        visited.generation = u32::MAX;
+        let mut visited = VisitedList::Stamps {
+            stamps: vec![1, 1],
+            generation: u32::MAX,
+        };
         visited.prepare(2);
-        assert_eq!(visited.generation, 1);
-        assert!(visited.stamps.iter().all(|stamp| *stamp == 0));
+        assert!(matches!(visited, VisitedList::Stamps { generation: 1, .. }));
+        assert_eq!(visited.mark(1), Some(false));
         assert_eq!(visited.mark(0), Some(false));
         assert_eq!(visited.mark(0), Some(true));
     }
 
     #[test]
+    fn batch_marks_reset_across_word_and_storage_boundaries() {
+        let mut visited = VisitedList::for_batch();
+        for len in [63_u32, 64, 65, 65_535, 65_536, 65_537] {
+            visited.prepare(len as usize);
+            for node in [0, len - 1] {
+                assert_eq!(visited.mark(node), Some(false));
+                assert_eq!(visited.mark(node), Some(true));
+            }
+            assert_eq!(visited.mark(len), None);
+        }
+        assert!(matches!(visited, VisitedList::Sparse { .. }));
+    }
+
+    #[test]
     fn large_batch_visit_marks_only_allocate_for_visited_nodes() {
-        let mut visited = VisitedList::for_batch(1_000_000);
+        let mut visited = VisitedList::for_batch();
         visited.prepare(1_000_001);
-        assert!(visited.stamps.is_empty());
+        assert!(matches!(visited, VisitedList::Sparse { .. }));
         assert_eq!(visited.mark(1_000_000), Some(false));
         assert_eq!(visited.mark(1_000_000), Some(true));
         assert_eq!(visited.mark(1_000_001), None);

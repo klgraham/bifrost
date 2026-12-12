@@ -179,9 +179,9 @@ fn measure(count: u32) {
 }
 
 // Retained bytes alone would miss rebuilding a temporary graph and dropping
-// it. Limit *all* allocations for one low-degree insert into a large base.
-fn guard_single_insert() {
-    const COUNT: u32 = 65_536;
+// it. Count every allocation on either side of the batch bitmap limit,
+// including a batch which crosses it on the second insert.
+fn guard_batch_allocations() {
     let mut index = HnswIndex::new(Config {
         dim: 2,
         m: 1,
@@ -191,18 +191,26 @@ fn guard_single_insert() {
         ..Config::default()
     })
     .unwrap();
-    for id in 0..COUNT {
-        index.insert(id, &[1.0, 0.0]).unwrap();
+    for count in [65_535, 65_536] {
+        for id in index.len() as u32..count {
+            index.insert(id, &[1.0, 0.0]).unwrap();
+        }
+        let region = Region::new(ALLOC);
+        let base = index.snapshot();
+        let mut batch = base.begin_batch();
+        assert_eq!(region.change().bytes_allocated, 0);
+        batch.insert(count, &[0.0, 1.0]).unwrap();
+        let first = region.change().bytes_allocated;
+        batch.insert(count + 1, &[0.0, 1.0]).unwrap();
+        let after = batch.finish().unwrap();
+        let total = region.change().bytes_allocated;
+        assert!(
+            total < 64 * 1024,
+            "two inserts at {count} nodes allocated {total} bytes"
+        );
+        assert_eq!(base.len() + 2, after.len());
+        eprintln!("{count} nodes: {first} bytes for one insert, {total} for two");
     }
-    let region = Region::new(ALLOC);
-    let base = index.snapshot();
-    let mut batch = base.begin_batch();
-    batch.insert(COUNT, &[0.0, 1.0]).unwrap();
-    let after = batch.finish().unwrap();
-    let bytes = region.change().bytes_allocated;
-    assert!(bytes < 64 * 1024, "single insert allocated {bytes} bytes");
-    assert_eq!(base.len() + 1, after.len());
-    eprintln!("Large-base single insert allocated {bytes} bytes");
 }
 
 fn main() {
@@ -212,5 +220,5 @@ fn main() {
     for count in [1024, 2048, 4096, 8192] {
         measure(count);
     }
-    guard_single_insert();
+    guard_batch_allocations();
 }
