@@ -1,13 +1,17 @@
 # Bifrost development environment
 
-The environment uses Rust 1.87.0 from `rust-toolchain.toml` and the two checked-in
-Cargo lockfiles. The library's minimum supported Rust version remains 1.87.
+The environment uses Rust 1.87.0 from `rust-toolchain.toml`. The library, verifier
+and competitor benchmark each have a checked-in Cargo lockfile. The library's
+minimum supported Rust version remains 1.87.
 The competitor crate includes USearch's native C/C++ backend. On Linux,
 `scripts/cargo.sh` selects GCC for compilation and linking, matching CI.
+On ARM64 Linux with GCC 12, the wrapper disables NumKong's optional NEON
+dot-product kernel because GCC cannot compile its dispatch code. On macOS
+the wrapper uses the active Xcode SDK unless you set `SDKROOT`.
 
 ## Local setup
 
-On macOS, install Xcode Command Line Tools and Python 3 first. On Ubuntu or
+On macOS, install Xcode Command Line Tools first. On Ubuntu or
 Debian, setup installs missing compiler tools with `apt-get`, using `sudo` when
 needed. Setup installs Rust through rustup when missing. Downloads require
 internet access and write to the user's Cargo and rustup caches.
@@ -19,11 +23,19 @@ bash scripts/setup.sh
 bash scripts/verify-environment.sh
 ```
 
-Setup fetches both locked dependency graphs and builds the library tests, the
-distance benchmark, the competitor benchmark, and the optional FiQA preparation
-binary. Rerunning setup refreshes dependencies for the current checkout.
-Verification runs formatting, Clippy, tests, and both synthetic benchmarks
-offline. No API key, data download, or embedding API call is needed.
+Setup fetches all three locked dependency graphs and builds the library tests,
+the verifier, both benchmarks, and the optional FiQA preparation binary.
+Rerunning setup refreshes dependencies for the current checkout. Offline
+verification runs formatting, Clippy, tests, the four public API checks and
+both synthetic benchmarks. No API key, dataset download, or embedding call is
+needed.
+
+The [verification skill](../.cursor/skills/verify-bifrost/SKILL.md) launches
+the Rust tool in `tools/verify-bifrost`. The tool records the command, exit
+status and test output for each drive. After cleanup, inspect
+`.cursor/skills/verify-bifrost/artifacts/<run-id>/persist-v3/cargo-test.txt`
+for both `writer_matches_v3_fixture ... ok` and `loads_v3_fixture ... ok`.
+Each drive keeps its own `meta.json` alongside that transcript.
 
 In Codex desktop's local environment settings for Bifrost, set the setup script
 to `bash scripts/setup.sh`. Add actions with these commands:
@@ -69,7 +81,7 @@ does not verify the cloud container.
 
 Setup runs with network access and fills the caches needed by offline commands.
 Maintenance repeats setup after the requested branch is checked out, covering
-changes to either lockfile. Reset the environment cache if its installed state
+changes to any lockfile. Reset the environment cache if its installed state
 becomes incompatible. These settings follow
 [OpenAI's cloud environment documentation](https://learn.chatgpt.com/docs/environments/cloud-environment).
 
@@ -113,3 +125,71 @@ without embeddings. Embedding generation needs `OPENAI_API_KEY` and network
 access. Cloud secrets are available only during setup, so they are not available
 to an ordinary agent-phase preparation command. Reusing an existing fixture
 allows offline benchmark execution.
+
+## Reproducing setup without Python
+
+These checks use a copy of the tracked files, empty tool caches and a PATH
+without either interpreter. They leave the host installation alone. Start in
+the repository root in Bash with the verifier files tracked.
+
+```bash
+set -euo pipefail
+work="$(mktemp -d)"
+git ls-files -z | COPYFILE_DISABLE=1 tar -cf "$work/src.tar" --null -T -
+cat > "$work/check.sh" <<'CHECK'
+set -eu
+export PATH="$HOME/.cargo/bin:$PATH"
+check_path() {
+  if command -v python || command -v python3; then
+    echo "Unexpected interpreter on PATH" >&2
+    exit 1
+  fi
+}
+check_path
+for pass in fresh repeat; do
+  bash scripts/setup.sh
+  check_path
+done
+CHECK
+```
+
+On macOS (tested on Apple silicon with macOS 27.2.1), give the subprocess a
+temporary home and a directory of system tools. Rustup may warn that the
+temporary home differs from the account's home.
+
+```bash
+mkdir "$work"/{source,bin,mac-home,tmp}
+tar -xf "$work/src.tar" -C "$work/source"
+for tool in /bin/* /usr/bin/* /usr/sbin/* /sbin/*; do
+  name=${tool##*/}
+  case "$name" in python*|pip*|pydoc*|idle*|2to3*) continue ;; esac
+  if [[ -f "$tool" && -x "$tool" && ! -e "$work/bin/$name" ]]; then
+    ln -s "$tool" "$work/bin/$name"
+  fi
+done
+(
+  cd "$work/source"
+  env -i HOME="$work/mac-home" PATH="$work/bin" TMPDIR="$work/tmp" \
+    bash -ec 'source "$1"; bash scripts/verify-environment.sh; check_path' _ "$work/check.sh"
+)
+```
+
+For a local equivalent of cloud setup and maintenance, use an empty Linux
+container. Disconnect it before verification. These commands copy the
+evidence out before the container exits. Run with `linux/arm64` and
+`debian:bookworm-slim` for the ARM64 Debian check.
+
+```bash
+container=$(docker run --rm -d --platform linux/amd64 -w /bifrost ubuntu:24.04 sleep 7200)
+docker cp - "$container:/bifrost" < "$work/src.tar"
+docker cp "$work/check.sh" "$container:/tmp/check.sh"
+docker exec "$container" bash /tmp/check.sh
+docker network disconnect bridge "$container"
+docker exec "$container" bash -ec '
+  export PATH="$HOME/.cargo/bin:$PATH"
+  if command -v python || command -v python3; then exit 1; fi
+  bash scripts/verify-environment.sh
+'
+docker cp "$container:/bifrost/.cursor/skills/verify-bifrost/artifacts" "$work/evidence"
+docker stop "$container"
+```

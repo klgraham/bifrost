@@ -23,15 +23,15 @@ external IDs and retrieve at most `k` nearest neighbors by cosine distance
 
 Preconditions:
 
-- `scripts/verify-bifrost.sh doctor` exited 0 for this checkout.
-- `scripts/verify-bifrost.sh launch --run-id $RUN_ID` compiled `--all-features` tests.
+- `"$helper" doctor` exited 0 for this checkout.
+- `"$helper" launch --run-id "$RUN_ID"` compiled `--all-features` tests.
 - Scratch `TMPDIR` is the launch scratch dir for `$RUN_ID`.
 
 - **Insert and nearest neighbor.** Drive the lib tests that insert three
   4-d basis vectors and search `k=2`. Run
-  `scripts/verify-bifrost.sh drive insert-and-search --run-id $RUN_ID`.
+  `"$helper" drive insert-and-search --run-id "$RUN_ID"`.
   The helper runs
-  `cargo test --all-features --lib -- --nocapture insert_and_search cosine_distance_ranking_is_correct empty_and_single_vector_indexes`.
+  `cargo test --locked --all-features --lib -- --nocapture insert_and_search cosine_distance_ranking_is_correct empty_and_single_vector_indexes`.
   Exit code `0`. Transcript contains
   `test index::tests::insert_and_search ... ok`.
 - **Ranking.** Same drive. Transcript contains

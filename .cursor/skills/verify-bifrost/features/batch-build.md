@@ -20,14 +20,14 @@ and receive dense external IDs starting at zero, then search the resulting index
 
 Preconditions:
 
-- `scripts/verify-bifrost.sh doctor` exited 0.
-- `scripts/verify-bifrost.sh launch --run-id $RUN_ID` compiled tests.
+- `"$helper" doctor` exited 0.
+- `"$helper" launch --run-id "$RUN_ID"` compiled tests.
 - Input vectors in the mapped test are length-3 slices (so `Config.dim` is `3`).
 
 - **Build then search.** Drive the batch test. Run
-  `scripts/verify-bifrost.sh drive batch-build --run-id $RUN_ID`.
+  `"$helper" drive batch-build --run-id "$RUN_ID"`.
   The helper runs
-  `cargo test --all-features --lib -- --nocapture build_batch_and_search`.
+  `cargo test --locked --all-features --lib -- --nocapture build_batch_and_search`.
   Exit code `0`. Transcript contains
   `test index::tests::build_batch_and_search ... ok`
   (four vectors; `search([FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0], 2)` returns length `2`).

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Run the verification skill with a standalone Rust tool. Setup and offline
+  verification use the pinned Rust toolchain and native build tools.
 - Narrow the crate-root persistence surface (0.x break). `mod serialize` is
   private. Stop re-exporting `save_file`, `HnswIndex::load`, `HEADER_SIZE`,
   `NODE_META_SIZE`, and `MIGRATABLE_VERSION`. Persist with `HnswIndex::save`;
