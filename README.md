@@ -1,7 +1,5 @@
 # Bifrost
 
-Bifrost navigates vector space.
-
 Bifrost is a Rust crate for approximate nearest-neighbor search. It keeps
 unit-normalized embeddings in an HNSW graph and returns the closest caller IDs
 it can find. Use it when you want ANN inside a Rust process: incremental insert,
