@@ -7,7 +7,7 @@ those changes affect an old search.
 
 ## Publication and storage
 
-The [batch example](../README.md#in-memory-snapshots-and-atomic-inserts) shows
+The [batch example](../README.md#in-memory-snapshots-and-atomic-batches) shows
 how to produce a candidate. Keep serving the base during your transaction.
 After a successful commit, switch readers to the candidate in your application.
 Keep using the base on failure. Two batches from the same base are independent
@@ -29,7 +29,80 @@ branches, so the application also decides how to serialize competing commits.
   log. The v3 writer streams vectors in node order, so the on-disk offsets and
   mapped search interface stay the same.
 
-## Reproduce the workload
+## Filtered search
+
+The ID map holds one node number per live ID. Removing an ID erases its map
+entry. Replacing it appends a new node and points the entry at that node.
+The old snapshot keeps its own map and edges. A search checks that the map
+points at the particular node it found before calling the predicate. This
+keeps an old version from leaking into hits even if it is closer to the query.
+
+Upper layers use the usual greedy descent. At layer zero, hidden nodes can
+enter the queue, including a removed entry point or the only bridge to a
+match. Only live matches count toward the search width. Once enough matches
+have been found, the farthest retained candidate bounds further exploration.
+Results are approximate and sorted by cosine distance, then external ID.
+
+`search_filtered(query, k, allow)` returns exactly the smaller of `k` and the
+number of eligible live IDs. For `k = 0` it validates the query and returns
+without calling `allow`. Keep the predicate stable for the entire query.
+
+- A selective filter may make the walk visit every reachable node. Search
+  allocates visited marks for the physical graph, including old versions.
+- If the walk produces fewer than `min(k, snapshot.len())` hits, the search
+  starts over with an exact pass over the live map. That pass tests every
+  live ID, possibly calling `allow` a second time, scores every eligible
+  vector and uses O(k) extra space. An unreachable closer hit can displace a
+  graph hit. When fewer than `k` IDs qualify, the result contains all of them.
+- `search_filtered_with_stats` returns the same hits plus `used_fallback`.
+  This flag measures the extra scan only. A long graph walk alone leaves it
+  false.
+
+Ordinary `search` and `search_with_ef` apply the live filter and fallback
+when removed or superseded nodes exist. On an insert-only snapshot they
+retain the graph-only behavior of the builder and mapped reader. To fill a
+short result on an insert-only snapshot, use `search_filtered(query, k, |_| true)`.
+
+### Physical reclamation
+
+`snapshot.len()` counts live IDs. The graph inspection methods expose
+physical nodes, so iterating `0..snapshot.graph().node_count()` can encounter
+removed IDs and multiple versions of one ID. Even an empty live set can
+retain an entry point. Each replacement or reinsertion consumes another
+node and vector offset against the `u32` limits.
+
+For compaction, build a fresh `HnswIndex` from the application's current
+ID/vector pairs using `insert` to preserve IDs. Publish its snapshot at a
+consistent application commit. Old readers can finish on the previous graph,
+and its storage is released when the last owner drops it. The fresh builder
+can also write a v3 file with one node per ID.
+
+### Filter selectivity and recall
+
+Run `bash scripts/cargo.sh bench --locked --bench filtered`. The
+[probe](../benches/filtered.rs) builds 4,096 seeded 32-dimensional unit
+vectors, removes IDs divisible by 11 and replaces remaining IDs divisible by
+7. There are 3,723 live IDs and 4,628 physical nodes. It uses `m=8`,
+`ef_construction=100`, `ef_search=48` and `k=10`. Each row uses the same
+128 queries with random per-query ID masks at the given acceptance probability.
+
+| Allowed | Recall@10 | Mean hits | Scans / 128 | Median µs | p95 µs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100% | 0.8859 | 10.000 | 0 | 38.5 | 46.9 |
+| 50% | 0.9477 | 10.000 | 0 | 65.5 | 80.5 |
+| 10% | 1.0000 | 10.000 | 0 | 225.0 | 270.6 |
+| 1% | 1.0000 | 10.000 | 0 | 861.3 | 971.0 |
+| 0.25% | 1.0000 | 8.594 | 58 | 883.2 | 958.5 |
+| 0.10% | 1.0000 | 4.164 | 128 | 891.0 | 937.6 |
+
+This single-threaded macOS arm64 run used Rust 1.87.0. Timings include the
+predicate and any fallback, excluding mask generation and brute force.
+Recall divides total overlap by the total number of exact hits available
+up to ten per query. The probe checks every hit's ID, current distance and
+order, requires the same count as brute force, and checks exact equality
+on fallback. At 1% eligibility, the walk alone can cover most of the graph.
+
+## Reproduce the insert workload
 
 Run the release probe with the repository toolchain.
 

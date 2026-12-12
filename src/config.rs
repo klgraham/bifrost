@@ -44,7 +44,8 @@ pub struct Config {
     /// for non-finite coordinates or an L2 norm more than
     /// [`crate::vector::UNIT_NORM_TOLERANCE`] from `1`.
     ///
-    /// [`crate::HnswBatch::insert`] always validates its input.
+    /// [`crate::HnswBatch::insert`] and [`crate::HnswBatch::upsert`] always
+    /// validate their inputs.
     /// Default is `false`: release builds keep the previous unchecked
     /// contract. Debug builds always `debug_assert` the same conditions so
     /// NaN/Inf and clearly unnormalized inputs fail in development. The flag

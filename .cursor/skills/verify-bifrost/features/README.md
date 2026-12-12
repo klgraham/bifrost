@@ -21,8 +21,9 @@ RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
   and `TMPDIR` is a disposable scratch directory.
 - Never write `.hnsw` files into the repo. Never enable `fiqa-prep`. Never run
   `benchmarks/competitors`.
-- Never drive deletion, in-place updates, or concurrent mutation — the crate
-  does not support them.
+- The snapshot batch and search tests run separately from the four drives.
+  Run `cargo test --locked --test filtered` for logical removal, replacement
+  and query-local filtering.
 
 ## Driving conventions
 

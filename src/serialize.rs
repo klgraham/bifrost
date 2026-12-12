@@ -220,7 +220,15 @@ impl LoadedHnsw {
             scratch: RefCell::new(vec![0.0; usize::from(self.header.dim)]),
         };
         let entry_point = (self.header.node_count > 0).then_some(self.header.entry_point);
-        let candidates = search_knn(&graph, query, k, ef, entry_point, self.header.entry_level)?;
+        let candidates = search_knn(
+            &graph,
+            query,
+            k,
+            ef,
+            entry_point,
+            self.header.entry_level,
+            |_| true,
+        )?;
         Ok(hits_from_candidates(&graph, candidates))
     }
 

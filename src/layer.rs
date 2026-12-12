@@ -254,9 +254,7 @@ where
     search_layer_excluding(graph, entry_point, level, query, ef, None, &mut visited)
 }
 
-/// Greedy search at one layer. `visited` is prepared for this hop so a caller
-/// can reuse the stamp buffer across layers. The frontier is a min-heap on
-/// distance, then node index (the same order as the previous full-sort hop).
+/// During construction the new node must not be visited, even for routing.
 pub(crate) fn search_layer_excluding<G>(
     graph: &G,
     entry_point: NodeIndex,
@@ -269,8 +267,34 @@ pub(crate) fn search_layer_excluding<G>(
 where
     G: SearchGraph,
 {
+    walk_layer(graph, entry_point, level, query, ef, visited, |node| {
+        if excluded == Some(node) {
+            Visit::Skip
+        } else {
+            Visit::Include
+        }
+    })
+}
+
+enum Visit {
+    Skip,
+    RouteOnly,
+    Include,
+}
+
+/// The frontier can route through any non-skipped node. Only eligible
+/// candidates fill the result set and tighten the stopping distance.
+fn walk_layer(
+    graph: &impl SearchGraph,
+    entry_point: NodeIndex,
+    level: u8,
+    query: &[f32],
+    ef: u32,
+    visited: &mut VisitedList,
+    classify: impl Fn(NodeIndex) -> Visit,
+) -> Result<SearchResult> {
     let entry_distance = graph.distance(entry_point, level, query)?;
-    let ef = usize::try_from(ef.max(1)).expect("u32 fits usize on supported targets");
+    let ef = ef.min(graph.node_count()).max(1) as usize;
     visited.prepare(graph.node_count() as usize);
     let Some(seen) = visited.mark(entry_point) else {
         return Err(Error::InvalidNode(entry_point));
@@ -280,13 +304,16 @@ where
     let mut frontier = BinaryHeap::with_capacity(ef);
     let mut results = Vec::new();
 
-    if excluded != Some(entry_point) {
+    let admission = classify(entry_point);
+    if !matches!(admission, Visit::Skip) {
         let entry = Candidate {
             node_index: entry_point,
             distance: entry_distance,
         };
         frontier.push(Reverse(entry));
-        insert_bounded(&mut results, entry, ef);
+        if matches!(admission, Visit::Include) {
+            insert_bounded(&mut results, entry, ef);
+        }
     }
 
     while let Some(Reverse(current)) = frontier.pop() {
@@ -307,9 +334,6 @@ where
             if seen {
                 continue;
             }
-            if excluded == Some(neighbor) {
-                continue;
-            }
             let Ok(distance) = graph.distance(neighbor, level, query) else {
                 continue;
             };
@@ -323,8 +347,16 @@ where
                     results.last().expect("non-empty bounded results"),
                 ) == Ordering::Less
             {
+                // Avoid an ID lookup and caller predicate for neighbors
+                // already outside the bound, regardless of eligibility.
+                let admission = classify(neighbor);
+                if matches!(admission, Visit::Skip) {
+                    continue;
+                }
                 frontier.push(Reverse(candidate));
-                insert_bounded(&mut results, candidate, ef);
+                if matches!(admission, Visit::Include) {
+                    insert_bounded(&mut results, candidate, ef);
+                }
             }
         }
     }
@@ -342,7 +374,8 @@ where
     })
 }
 
-/// Greedy multi-layer descent followed by a layer-0 candidate search.
+/// Greedy multi-layer descent. Only layer zero produces hits, so upper
+/// layers remain unfiltered even when the entry point has been removed.
 pub(crate) fn search_knn<G>(
     graph: &G,
     query: &[f32],
@@ -350,6 +383,7 @@ pub(crate) fn search_knn<G>(
     ef_search: u16,
     entry_point: Option<NodeIndex>,
     entry_level: u8,
+    eligible: impl Fn(NodeIndex) -> bool,
 ) -> Result<Vec<Candidate>>
 where
     G: SearchGraph,
@@ -374,7 +408,13 @@ where
     // caller asking for more neighbors than `ef_search` still receives them.
     let requested = u32::try_from(k).unwrap_or(u32::MAX);
     let ef = u32::from(ef_search).max(requested);
-    let result = search_layer_excluding(graph, entry_point, 0, query, ef, None, &mut visited)?;
+    let result = walk_layer(graph, entry_point, 0, query, ef, &mut visited, |node| {
+        if eligible(node) {
+            Visit::Include
+        } else {
+            Visit::RouteOnly
+        }
+    })?;
     Ok(result.candidates.into_iter().take(k).collect())
 }
 
@@ -527,7 +567,7 @@ mod tests {
         graph.add_bidirectional_edge(0, 0, 1).unwrap();
         graph.add_bidirectional_edge(0, 1, 2).unwrap();
         graph.add_bidirectional_edge(0, 2, 3).unwrap();
-        let candidates = search_knn(&graph, &[1.0], 4, 2, Some(0), 0).unwrap();
+        let candidates = search_knn(&graph, &[1.0], 4, 2, Some(0), 0, |_| true).unwrap();
         assert_eq!(candidates.len(), 4);
     }
 

@@ -84,7 +84,7 @@ same failures. The flag is not stored in `.hnsw` snapshots. Call
 `ef_search = 100`, `max_level = 16`, `level_mult = 1 - 1/m` (`0.9375` when
 `m = 16`), no `rng_seed`, and `check_vectors = false`.
 
-## In-memory snapshots and atomic inserts
+## In-memory snapshots and atomic batches
 
 Use `snapshot()` to keep serving one graph while you prepare another. Capturing
 or cloning a snapshot takes constant time. Readers can take owned clones across
@@ -96,14 +96,19 @@ use bifrost::{Config, HnswIndex};
 fn main() -> bifrost::Result<()> {
     let mut index = HnswIndex::new(Config { dim: 2, ..Config::default() })?;
     index.insert(7, &[1.0, 0.0])?;
+    index.insert(8, &[0.0, 1.0])?;
     let before = index.snapshot();
     let mut batch = before.begin_batch();
-    batch.insert(1001, &[0.0, 1.0])?;
-    batch.insert(1002, &[-1.0, 0.0])?;
+    batch.remove(7)?;
+    batch.upsert(8, &[-1.0, 0.0])?;
+    batch.insert(9, &[1.0, 0.0])?;
     let after = batch.finish()?;
 
-    assert_eq!(before.search(&[0.0, 1.0], 1)?[0].id, 7);
-    assert_eq!(after.search(&[0.0, 1.0], 1)?[0].id, 1001);
+    let query = [1.0, 0.0];
+    let hits = after.search_filtered(&query, 1, |id| id != 9)?;
+    assert_eq!((hits[0].id, hits[0].distance), (8, 2.0));
+    assert_eq!(after.search(&query, 1)?[0].id, 9);
+    assert_eq!(before.search(&query, 1)?[0].id, 7);
     Ok(())
 }
 ```
@@ -112,13 +117,30 @@ Your application decides when to publish `after`. If its commit fails, drop
 the candidate. The original index and `before` stay unchanged. Start the next
 batch on whichever snapshot you publish.
 
-Batch inserts always check dimensions, finiteness and unit norm. A duplicate
-ID or any other insertion error aborts the whole batch. Later inserts and
-`finish()` return the first insertion error. Start over from `before` to retry
-every new ID. Dropping an unfinished batch also discards all its inserts.
+Batch operations see earlier writes in order.
 
-See [snapshot storage and measurements](docs/snapshots.md) for the cost of
-keeping an old reader and the effect on search latency.
+| Operation | Live ID | Missing or removed ID |
+| --- | --- | --- |
+| `insert(id, vector)` | Aborts with `DuplicateExternalId` | Inserts |
+| `upsert(id, vector)` | Replaces the live vector | Inserts |
+| `remove(id)` | Hides the vector and returns `Ok(true)` | Returns `Ok(false)` |
+
+The last successful write determines which vector is visible. Both `insert`
+and `upsert` check dimensions, finiteness and unit norm. Any error
+discards all changes. Later operations and `finish()` repeat the first error.
+Start a fresh batch from `before` to retry.
+
+`after.len()` counts live IDs. `after.graph().node_count()` also counts old
+nodes that can still route searches. In the example these counts are 2 and 4.
+The filter hides ID 9 for one query only.
+
+`search_filtered` returns `k` eligible live IDs, or all of them if fewer
+qualify, ordered by distance then ID. A selective filter can visit the whole
+reachable graph. If the graph
+returns too few hits, an exact scan of live IDs fills the result. Ordinary
+snapshot searches also use this fallback after a removal or replacement.
+See [search costs, reclamation and measurements](docs/snapshots.md#filtered-search)
+for when the scan runs and how to detect it.
 
 ## Persistence
 
@@ -177,8 +199,9 @@ Bifrost implements that algorithm. It does not rename it.
 
 ## Limits
 
-Deletion, in-place updates, concurrent mutation, filtering, and quantization
-are not supported.
+Removal, replacement and filtering are available through in-memory snapshots.
+The mutable builder and mapped files keep their existing APIs. Concurrent
+mutation and quantization are unsupported.
 
 ## Verify
 
