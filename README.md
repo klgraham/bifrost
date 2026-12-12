@@ -135,9 +135,9 @@ nodes that can still route searches. In the example these counts are 2 and 4.
 The filter hides ID 9 for one query only.
 
 `search_filtered` returns `k` eligible live IDs, or all of them if fewer
-qualify, ordered by distance then ID. A selective filter can visit the whole
-reachable graph. If the graph
-returns too few hits, an exact scan of live IDs fills the result. Ordinary
+qualify. It sorts the returned hits by distance, then ID. A selective filter
+can visit the whole reachable graph. If the graph returns too few hits,
+an exact scan of live IDs fills the result. Ordinary
 snapshot searches also use this fallback after a removal or replacement.
 See [search costs, reclamation and measurements](docs/snapshots.md#filtered-search)
 for when the scan runs and how to detect it.

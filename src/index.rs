@@ -664,9 +664,10 @@ impl HnswSnapshot {
         Ok(hits_from_candidates(&self.graph, candidates))
     }
 
-    /// Returns `min(k, eligible live IDs)` hits, nearest first with external
-    /// ID as the tie breaker. The predicate applies only to this query.
-    /// It must give a stable answer for each ID and can be called twice.
+    /// Returns `min(k, eligible live IDs)` hits ordered by distance, then
+    /// external ID. The graph breaks ties at the cutoff by node index, so
+    /// ID ordering applies among the returned hits. The query-local predicate
+    /// must give a stable answer for each ID and can be called twice.
     ///
     /// Hidden nodes can route the search but never occupy result slots.
     /// Ranking is approximate. A selective predicate can make the walk visit

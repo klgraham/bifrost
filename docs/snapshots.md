@@ -41,7 +41,9 @@ Upper layers use the usual greedy descent. At layer zero, hidden nodes can
 enter the queue, including a removed entry point or the only bridge to a
 match. Only live matches count toward the search width. Once enough matches
 have been found, the farthest retained candidate bounds further exploration.
-Results are approximate and sorted by cosine distance, then external ID.
+The graph breaks ties at the cutoff by physical node index. Returned hits
+are sorted by cosine distance, then external ID. The exact fallback also
+uses external ID to decide which tied hits make the cutoff.
 
 `search_filtered(query, k, allow)` returns exactly the smaller of `k` and the
 number of eligible live IDs. For `k = 0` it validates the query and returns

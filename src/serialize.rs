@@ -867,8 +867,7 @@ fn read_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().expect("four-byte integer"))
 }
 
-// Miri does not emulate OS-backed memory mapping; the safe core tests still
-// run under Miri while persistence is covered on both CI operating systems.
+// Run persistence tests natively because Miri lacks OS-backed memory mapping.
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
