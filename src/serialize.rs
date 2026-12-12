@@ -21,7 +21,7 @@ use memmap2::{Mmap, MmapOptions};
 use crate::{
     Config, Error, HnswIndex, NodeIndex, NodeMeta, Result, SearchHit,
     index::hits_from_candidates,
-    layer::{SearchGraph, SearchVectors, search_knn},
+    layer::{SearchGraph, search_knn},
     vector::cosine_distance_unchecked,
 };
 
@@ -167,7 +167,10 @@ impl LoadedHnsw {
     /// Mapped vector for `node_index`, if the node exists and the span is valid.
     #[must_use]
     pub fn vector(&self, node_index: NodeIndex) -> Option<VectorView<'_>> {
-        let node = self.node(node_index)?;
+        self.vector_for(self.node(node_index)?)
+    }
+
+    fn vector_for(&self, node: NodeMeta) -> Option<VectorView<'_>> {
         let relative_start = (node.vector_offset as usize).checked_mul(4)?;
         let start = self.sections.vectors.start.checked_add(relative_start)?;
         let byte_length = usize::from(self.header.dim).checked_mul(4)?;
@@ -212,21 +215,13 @@ impl LoadedHnsw {
     /// [`HnswIndex`].
     pub fn search_with_ef(&self, query: &[f32], k: usize, ef: u16) -> Result<Vec<SearchHit>> {
         self.check_vector(query)?;
-        let store = MappedVectors {
+        let graph = MappedSearch {
             loaded: self,
             scratch: RefCell::new(vec![0.0; usize::from(self.header.dim)]),
         };
         let entry_point = (self.header.node_count > 0).then_some(self.header.entry_point);
-        let candidates = search_knn(
-            self,
-            &store,
-            query,
-            k,
-            ef,
-            entry_point,
-            self.header.entry_level,
-        )?;
-        Ok(hits_from_candidates(self, candidates))
+        let candidates = search_knn(&graph, query, k, ef, entry_point, self.header.entry_level)?;
+        Ok(hits_from_candidates(&graph, candidates))
     }
 
     /// Number of nodes in the snapshot.
@@ -384,30 +379,35 @@ impl<'a> EdgeView<'a> {
     }
 }
 
-struct MappedVectors<'a> {
+struct MappedSearch<'a> {
     loaded: &'a LoadedHnsw,
     scratch: RefCell<Vec<f32>>,
 }
 
-impl SearchGraph for LoadedHnsw {
+impl SearchGraph for MappedSearch<'_> {
     fn node_count(&self) -> NodeIndex {
-        self.header.node_count
+        self.loaded.header.node_count
     }
 
     fn node(&self, node_index: NodeIndex) -> Option<NodeMeta> {
-        LoadedHnsw::node(self, node_index)
+        self.loaded.node(node_index)
     }
 
     fn neighbors(&self, level: u8, node_index: NodeIndex) -> impl Iterator<Item = NodeIndex> + '_ {
-        self.edges(level, node_index).iter()
+        self.loaded.edges(level, node_index).iter()
     }
-}
 
-impl SearchVectors for MappedVectors<'_> {
-    fn distance(&self, node_index: NodeIndex, query: &[f32]) -> Result<f32> {
-        let Some(view) = self.loaded.vector(node_index) else {
-            return Err(Error::InvalidNode(node_index));
-        };
+    fn distance(&self, node_index: NodeIndex, level: u8, query: &[f32]) -> Result<f32> {
+        let node = self
+            .node(node_index)
+            .ok_or(Error::InvalidNode(node_index))?;
+        if node.level < level {
+            return Err(Error::InvalidLayer(level));
+        }
+        let view = self
+            .loaded
+            .vector_for(node)
+            .ok_or(Error::InvalidNode(node_index))?;
         let mut scratch = self.scratch.borrow_mut();
         view.copy_into(&mut scratch).ok_or(Error::InvalidFile(
             "mapped vector length does not match dim",
@@ -441,8 +441,8 @@ pub(crate) fn save_file(index: &HnswIndex, path: impl AsRef<Path>) -> Result<()>
         ef_search: config.ef_search,
         max_level: config.max_level,
         level_mult: config.level_mult,
-        entry_point: index.entry_point.unwrap_or(0),
-        entry_level: index.entry_level,
+        entry_point: index.entry_point().unwrap_or(0),
+        entry_level: index.entry_level(),
         layer_count: index.layer_count(),
         reserved: [0; 24],
     };
@@ -450,10 +450,10 @@ pub(crate) fn save_file(index: &HnswIndex, path: impl AsRef<Path>) -> Result<()>
 
     replace_file(path, |writer| {
         writer.write_all(&encode_header(&header))?;
-        for &value in &index.vector_data {
+        for &value in index.graph().vectors() {
             writer.write_all(&value.to_bits().to_le_bytes())?;
         }
-        for &node in &index.graph().node_data {
+        for node in index.graph().nodes() {
             writer.write_all(&encode_node(node))?;
         }
         write_u32_values(writer, &edge_offsets)?;
@@ -554,10 +554,10 @@ fn update_data_crc(
     lengths: &[u32],
     edges: &[u32],
 ) {
-    for &value in &index.vector_data {
+    for &value in index.graph().vectors() {
         hasher.update(&value.to_bits().to_le_bytes());
     }
-    for &node in &index.graph().node_data {
+    for node in index.graph().nodes() {
         hasher.update(&encode_node(node));
     }
     for values in [offsets, lengths, edges] {
@@ -940,7 +940,7 @@ mod tests {
             assert_eq!(loaded.node(node), index.node(node));
             assert_eq!(
                 loaded.vector(node).unwrap().iter().collect::<Vec<_>>(),
-                index.vector_store().get(node)
+                index.graph().vector(node)
             );
             for level in 0..index.layer_count() {
                 assert_eq!(

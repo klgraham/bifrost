@@ -14,6 +14,14 @@
 //! and [`LoadedHnsw::search_with_ef`] override the stored candidate width for
 //! one query.
 //!
+//! # In-memory snapshots
+//!
+//! [`HnswIndex::snapshot`] captures a searchable [`HnswSnapshot`] in O(1).
+//! Use [`HnswSnapshot::begin_batch`] to prepare inserts with caller-chosen IDs.
+//! [`HnswBatch::finish`] returns an independent candidate for the application
+//! to publish. Readers keep their original graph, including reverse links.
+//! A failed or dropped batch publishes nothing.
+//!
 //! # Distance contract
 //!
 //! Insert and search treat vectors as unit-normalized `f32`. Cosine distance
@@ -22,7 +30,7 @@
 //! [`Error::DimensionMismatch`] when the arguments have different lengths.
 //! Insert and search `debug_assert` finite, near-unit vectors;
 //! [`Config::check_vectors`] returns [`Error::InvalidVector`] for the same
-//! failures.
+//! failures. [`HnswBatch::insert`] always checks the input.
 //!
 //! # Persistence
 //!
@@ -77,5 +85,5 @@ pub mod vector;
 pub use config::Config;
 pub use error::{Error, Result};
 pub use graph::{ExternalId, Graph, NodeIndex, NodeMeta};
-pub use index::{HnswIndex, SearchHit};
+pub use index::{HnswBatch, HnswIndex, HnswSnapshot, SearchHit};
 pub use serialize::{EdgeView, Header, LoadedHnsw, MAGIC, VERSION, VectorView, load_file};

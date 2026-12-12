@@ -1,3 +1,7 @@
+use std::{fmt, sync::Arc};
+
+use rpds::VectorSync;
+
 use crate::{Error, Result};
 
 /// Caller-facing identifier stored with each vector.
@@ -21,13 +25,21 @@ pub struct NodeMeta {
     /// Highest layer this node occupies. The node has adjacency slots on
     /// layers `0..=level`.
     pub level: u8,
-    /// Start of the node's vector in the packed `f32` store, as an element
-    /// index (not a byte offset). The on-disk layout uses the same unit:
-    /// multiply by 4 to reach the vector section.
+    /// Start of the node's vector in the packed on-disk vector section,
+    /// measured in `f32` elements.
     pub vector_offset: u32,
 }
 
-/// Per-layer graph used while constructing an index.
+// The persistent vector shares individual nodes. Detaching a node copies
+// only metadata and handles, including one handle per occupied layer.
+#[derive(Clone)]
+struct Node {
+    meta: NodeMeta,
+    vector: Arc<[f32]>,
+    layers: Box<[Arc<Vec<NodeIndex>>]>,
+}
+
+/// Graph used by the mutable index and its immutable snapshots.
 ///
 /// Inspect a live index through [`crate::HnswIndex::graph`] or the index's
 /// read-only accessors. The graph stored on an index cannot be replaced, and
@@ -38,12 +50,22 @@ pub struct NodeMeta {
 /// (a reverse-edge failure undoes the forward write), then reverse links are
 /// pruned on the neighbor only, so a dropped `A → B` edge can leave `B → A`
 /// in place.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Graph {
-    pub(crate) node_data: Vec<NodeMeta>,
-    construction_layers: Vec<Vec<Vec<NodeIndex>>>,
+    nodes: VectorSync<Node>,
+    layer_count: u8,
     #[cfg(test)]
     fail_add_edge_from: Option<NodeIndex>,
+}
+
+// Nodes contain caller embeddings. Keep diagnostics bounded and omit the payload.
+impl fmt::Debug for Graph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Graph")
+            .field("node_count", &self.node_count())
+            .field("layer_count", &self.layer_count())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -100,23 +122,62 @@ impl Graph {
         external_id: ExternalId,
         level: u8,
         vector_offset: u32,
+        vector: &[f32],
     ) -> Result<()> {
-        Self::check_insert_node(self.node_data.len(), node_index)?;
-
-        let old_node_count = self.node_data.len();
-        while self.construction_layers.len() <= usize::from(level) {
-            self.construction_layers
-                .push(vec![Vec::new(); old_node_count]);
-        }
-        for layer in &mut self.construction_layers {
-            layer.push(Vec::new());
-        }
-        self.node_data.push(NodeMeta {
-            external_id,
-            level,
-            vector_offset,
+        Self::check_insert_node(self.nodes.len(), node_index)?;
+        let count = level.checked_add(1).ok_or(Error::InvalidLayer(level))?;
+        self.nodes.push_back_mut(Node {
+            meta: NodeMeta {
+                external_id,
+                level,
+                vector_offset,
+            },
+            vector: Arc::from(vector),
+            layers: (0..count).map(|_| Arc::default()).collect(),
         });
+        self.layer_count = self.layer_count.max(count);
         Ok(())
+    }
+
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeMeta> + '_ {
+        self.nodes.iter().map(|node| node.meta)
+    }
+
+    pub(crate) fn vectors(&self) -> impl Iterator<Item = &f32> {
+        self.nodes.iter().flat_map(|node| node.vector.iter())
+    }
+
+    #[inline]
+    pub(crate) fn vector(&self, node: NodeIndex) -> &[f32] {
+        &self.nodes[node as usize].vector
+    }
+
+    // Fetch metadata and coordinates with one traversal of the node table.
+    #[inline]
+    pub(crate) fn vector_at(&self, node: NodeIndex, level: u8) -> Result<&[f32]> {
+        let row = self
+            .nodes
+            .get(node as usize)
+            .ok_or(Error::InvalidNode(node))?;
+        if row.meta.level < level {
+            return Err(Error::InvalidLayer(level));
+        }
+        Ok(&row.vector)
+    }
+
+    #[inline]
+    pub(crate) fn edge_list(&self, level: u8, node: NodeIndex) -> Option<&Arc<Vec<NodeIndex>>> {
+        self.nodes
+            .get(node as usize)?
+            .layers
+            .get(usize::from(level))
+    }
+
+    fn edge_list_mut(&mut self, level: u8, node: NodeIndex) -> Option<&mut Arc<Vec<NodeIndex>>> {
+        self.nodes
+            .get_mut(node as usize)?
+            .layers
+            .get_mut(usize::from(level))
     }
 
     /// Outgoing neighbors of `node_index` at `level`.
@@ -126,17 +187,10 @@ impl Graph {
     /// outgoing edge on one node and leaves the peer's reverse edge in place,
     /// so `edges(level, a)` containing `b` does not imply the reverse.
     #[must_use]
+    #[inline]
     pub fn edges(&self, level: u8, node_index: NodeIndex) -> &[NodeIndex] {
-        let Some(node) = self.node(node_index) else {
-            return &[];
-        };
-        if node.level < level {
-            return &[];
-        }
-        self.construction_layers
-            .get(usize::from(level))
-            .and_then(|layer| layer.get(node_index as usize))
-            .map_or(&[], Vec::as_slice)
+        self.edge_list(level, node_index)
+            .map_or(&[], |edges| edges.as_slice())
     }
 
     pub(crate) fn add_edge(
@@ -154,33 +208,39 @@ impl Graph {
         if source_meta.level < level || destination_meta.level < level {
             return Err(Error::InvalidLayer(level));
         }
-        let Some(layer) = self.construction_layers.get_mut(usize::from(level)) else {
-            return Err(Error::InvalidLayer(level));
-        };
         #[cfg(test)]
         if self.fail_add_edge_from == Some(source) {
             self.fail_add_edge_from = None;
             return Err(Error::InvalidNode(source));
         }
-        let edges = &mut layer[source as usize];
+        let edges = self
+            .edge_list_mut(level, source)
+            .ok_or(Error::InvalidLayer(level))?;
         Ok(match edges.binary_search(&destination) {
             Ok(_) => false,
             Err(position) => {
-                edges.insert(position, destination);
+                if let Some(list) = Arc::get_mut(edges) {
+                    list.insert(position, destination);
+                } else {
+                    // A cloned Vec has no spare capacity. Include the new link
+                    // in the first allocation instead of growing it twice.
+                    let mut list = Vec::with_capacity(edges.len() + 1);
+                    list.extend_from_slice(&edges[..position]);
+                    list.push(destination);
+                    list.extend_from_slice(&edges[position..]);
+                    *edges = Arc::new(list);
+                }
                 true
             }
         })
     }
 
     pub(crate) fn remove_edge(&mut self, level: u8, source: NodeIndex, destination: NodeIndex) {
-        let Some(layer) = self.construction_layers.get_mut(usize::from(level)) else {
-            return;
-        };
-        let Some(edges) = layer.get_mut(source as usize) else {
+        let Some(edges) = self.edge_list_mut(level, source) else {
             return;
         };
         if let Ok(position) = edges.binary_search(&destination) {
-            edges.remove(position);
+            Arc::make_mut(edges).remove(position);
         }
     }
 
@@ -207,24 +267,21 @@ impl Graph {
     ///
     /// Used to restore a snapshot taken before insert mutations. `edges` must
     /// already be sorted and unique.
-    pub(crate) fn replace_edges(&mut self, level: u8, source: NodeIndex, edges: Vec<NodeIndex>) {
-        let Some(layer) = self.construction_layers.get_mut(usize::from(level)) else {
-            return;
-        };
-        let Some(slot) = layer.get_mut(source as usize) else {
-            return;
-        };
-        *slot = edges;
+    pub(crate) fn replace_edges(
+        &mut self,
+        level: u8,
+        source: NodeIndex,
+        edges: Arc<Vec<NodeIndex>>,
+    ) {
+        if let Some(slot) = self.edge_list_mut(level, source) {
+            *slot = edges;
+        }
     }
 
     /// Drops the most recently inserted node and any layers allocated for it.
     pub(crate) fn pop_last_node(&mut self, previous_layer_count: u8) {
-        let _ = self.node_data.pop();
-        for layer in &mut self.construction_layers {
-            let _ = layer.pop();
-        }
-        self.construction_layers
-            .truncate(usize::from(previous_layer_count));
+        self.nodes.drop_last_mut();
+        self.layer_count = previous_layer_count;
     }
 
     pub(crate) fn set_edges(
@@ -239,9 +296,6 @@ impl Graph {
         if source_meta.level < level {
             return Err(Error::InvalidLayer(level));
         }
-        if usize::from(level) >= self.construction_layers.len() {
-            return Err(Error::InvalidLayer(level));
-        }
 
         let mut edges = neighbors.into_iter().collect::<Vec<_>>();
         edges.sort_unstable();
@@ -254,7 +308,7 @@ impl Graph {
                 return Err(Error::InvalidLayer(level));
             }
         }
-        self.construction_layers[usize::from(level)][source as usize] = edges;
+        self.replace_edges(level, source, Arc::new(edges));
         Ok(())
     }
 
@@ -265,7 +319,7 @@ impl Graph {
     /// saturates at [`u32::MAX`] instead of panicking.
     #[must_use]
     pub fn node_count(&self) -> NodeIndex {
-        Self::node_index_from_len(self.node_data.len())
+        Self::node_index_from_len(self.nodes.len())
     }
 
     /// Number of allocated layers (highest assigned node level plus one).
@@ -273,14 +327,13 @@ impl Graph {
     /// `0` on an empty graph.
     #[must_use]
     pub fn layer_count(&self) -> u8 {
-        u8::try_from(self.construction_layers.len())
-            .expect("layer count cannot exceed the u8 node level range")
+        self.layer_count
     }
 
     /// Metadata for a dense internal node, if `node_index` exists.
     #[must_use]
     pub fn node(&self, node_index: NodeIndex) -> Option<NodeMeta> {
-        self.node_data.get(node_index as usize).copied()
+        self.nodes.get(node_index as usize).map(|node| node.meta)
     }
 
     /// Whether a directed edge exists from `source` to `destination` at `level`.
@@ -302,8 +355,8 @@ mod tests {
     #[test]
     fn inserts_dense_nodes_and_allocates_layers() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 100, 3, 0).unwrap();
-        graph.insert_node(1, 200, 2, 100).unwrap();
+        graph.insert_node(0, 100, 3, 0, &[]).unwrap();
+        graph.insert_node(1, 200, 2, 100, &[]).unwrap();
         assert_eq!(graph.node_count(), 2);
         assert_eq!(graph.layer_count(), 4);
         assert_eq!(graph.node(0).unwrap().external_id, 100);
@@ -313,7 +366,7 @@ mod tests {
     fn adjacency_is_sorted_duplicate_free_and_per_layer() {
         let mut graph = Graph::new();
         for node in 0..3 {
-            graph.insert_node(node, node + 10, 1, node).unwrap();
+            graph.insert_node(node, node + 10, 1, node, &[]).unwrap();
         }
         graph.add_edge(0, 0, 2).unwrap();
         graph.add_edge(0, 0, 1).unwrap();
@@ -326,8 +379,8 @@ mod tests {
     #[test]
     fn rejects_edges_above_either_node_level() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 10, 1, 0).unwrap();
-        graph.insert_node(1, 11, 0, 1).unwrap();
+        graph.insert_node(0, 10, 1, 0, &[]).unwrap();
+        graph.insert_node(1, 11, 0, 1, &[]).unwrap();
         assert!(matches!(
             graph.add_edge(1, 0, 1),
             Err(Error::InvalidLayer(1))
@@ -338,8 +391,8 @@ mod tests {
     #[test]
     fn bidirectional_edges_are_visible_from_both_nodes() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 10, 0, 0).unwrap();
-        graph.insert_node(1, 11, 0, 1).unwrap();
+        graph.insert_node(0, 10, 0, 0, &[]).unwrap();
+        graph.insert_node(1, 11, 0, 1, &[]).unwrap();
         graph.add_bidirectional_edge(0, 0, 1).unwrap();
         assert!(graph.has_edge(0, 0, 1));
         assert!(graph.has_edge(0, 1, 0));
@@ -349,7 +402,7 @@ mod tests {
     fn set_edges_replaces_with_sorted_unique_neighbors() {
         let mut graph = Graph::new();
         for node in 0..4 {
-            graph.insert_node(node, node + 10, 0, node).unwrap();
+            graph.insert_node(node, node + 10, 0, node, &[]).unwrap();
         }
         graph.add_edge(0, 0, 1).unwrap();
         graph.add_edge(0, 0, 2).unwrap();
@@ -365,8 +418,8 @@ mod tests {
     #[test]
     fn bidirectional_edge_is_atomic_when_reverse_fails() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 10, 0, 0).unwrap();
-        graph.insert_node(1, 11, 0, 1).unwrap();
+        graph.insert_node(0, 10, 0, 0, &[]).unwrap();
+        graph.insert_node(1, 11, 0, 1, &[]).unwrap();
         graph.fail_add_edge_from = Some(1);
         assert!(matches!(
             graph.add_bidirectional_edge(0, 0, 1),
@@ -440,8 +493,8 @@ mod tests {
     #[test]
     fn pop_last_node_restores_layer_count() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 10, 0, 0).unwrap();
-        graph.insert_node(1, 11, 3, 1).unwrap();
+        graph.insert_node(0, 10, 0, 0, &[]).unwrap();
+        graph.insert_node(1, 11, 3, 1, &[]).unwrap();
         assert_eq!(graph.layer_count(), 4);
         graph.pop_last_node(1);
         assert_eq!(graph.node_count(), 1);

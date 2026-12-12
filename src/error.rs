@@ -29,14 +29,14 @@ pub enum Error {
     /// A coordinate is non-finite, or the L2 norm is more than
     /// [`crate::vector::UNIT_NORM_TOLERANCE`] from `1`.
     ///
-    /// Returned only when [`crate::Config::check_vectors`] is set (or after
+    /// Always checked by [`crate::HnswBatch::insert`]. For mutable inserts
+    /// and searches, returned when [`crate::Config::check_vectors`] is set (or after
     /// [`crate::HnswIndex::set_check_vectors`] /
     /// [`crate::LoadedHnsw::set_check_vectors`]). Debug builds `debug_assert`
     /// the same contract even when the flag is off. Normalize the vector and
     /// drop NaN/Inf before retrying.
     InvalidVector(&'static str),
-    /// [`crate::HnswIndex::insert`] or [`crate::HnswIndex::build`] reused an
-    /// external ID already in the index.
+    /// An insert reused an external ID in the index or earlier in the batch.
     ///
     /// The payload is the colliding ID. [`crate::HnswIndex::build`] assigns
     /// `0..n-1` and is for an empty index; a second `build` or `build` after
