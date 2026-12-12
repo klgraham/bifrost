@@ -1,3 +1,4 @@
 /target
+/tools/verify-bifrost/target/
 /benchmarks/competitors/target/
 /.cursor/skills/verify-bifrost/artifacts/

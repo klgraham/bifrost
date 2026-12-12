@@ -21,14 +21,14 @@ reused external IDs via typed `bifrost::Error` values instead of panics.
 
 Preconditions:
 
-- `scripts/verify-bifrost.sh doctor` exited 0.
-- `scripts/verify-bifrost.sh launch --run-id $RUN_ID` compiled tests.
+- `"$helper" doctor` exited 0.
+- `"$helper" launch --run-id "$RUN_ID"` compiled tests.
 - No extra env vars. Do not pass `--features fiqa-prep`.
 
 - **Dimension mismatch.** Drive the error tests. Run
-  `scripts/verify-bifrost.sh drive api-errors --run-id $RUN_ID`.
+  `"$helper" drive api-errors --run-id "$RUN_ID"`.
   The helper runs
-  `cargo test --all-features --lib -- --nocapture dimension_mismatches_return_errors sparse_and_duplicate_external_ids invalid_configs_are_rejected`.
+  `cargo test --locked --all-features --lib -- --nocapture dimension_mismatches_return_errors sparse_and_duplicate_external_ids invalid_configs_are_rejected`.
   Exit code `0`. Transcript contains
   `test index::tests::dimension_mismatches_return_errors ... ok`.
 - **Duplicate id.** Same drive. Transcript contains

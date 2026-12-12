@@ -6,16 +6,15 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
 case "$(uname -s)" in
   Linux)
-    if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v python3 >/dev/null || ! command -v curl >/dev/null; then
+    if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v curl >/dev/null; then
       elevate=()
       if [[ "$(id -u)" != 0 ]]; then elevate=(sudo); fi
       "${elevate[@]}" apt-get update
-      "${elevate[@]}" apt-get install -y build-essential curl ca-certificates python3
+      "${elevate[@]}" apt-get install -y --no-install-recommends build-essential curl ca-certificates
     fi
     ;;
   Darwin)
     xcrun --find clang++ >/dev/null || { echo 'Install Xcode Command Line Tools: xcode-select --install' >&2; exit 1; }
-    command -v python3 >/dev/null || { echo 'Install Python 3 for the verification helper.' >&2; exit 1; }
     ;;
   *) echo 'Supported setup platforms: macOS and Debian/Ubuntu Linux.' >&2; exit 1 ;;
 esac
@@ -33,8 +32,10 @@ rustup toolchain install "$toolchain" --profile minimal --component rustfmt --co
 
 # Fetch includes optional dependencies, allowing fiqa-prep to compile offline.
 bash scripts/cargo.sh fetch --locked
+bash scripts/cargo.sh fetch --locked --manifest-path tools/verify-bifrost/Cargo.toml
 bash scripts/cargo.sh fetch --locked --manifest-path benchmarks/competitors/Cargo.toml
 bash scripts/cargo.sh test --locked --all-features --no-run
+bash scripts/cargo.sh build --locked --manifest-path tools/verify-bifrost/Cargo.toml
 bash scripts/cargo.sh build --locked --release --benches
 bash scripts/cargo.sh build --locked --release --manifest-path benchmarks/competitors/Cargo.toml
 bash scripts/cargo.sh build --locked --release --all-features --manifest-path benchmarks/competitors/Cargo.toml

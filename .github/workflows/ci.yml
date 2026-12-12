@@ -29,6 +29,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
+      - name: Check the verification helper
+        working-directory: tools/verify-bifrost
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
   # Isolated crate: clippy + unit tests only. Default features omit fiqa-prep, so
   # nothing downloads BEIR FiQA. USearch 2.26 compiles a C++17 cxx backend plus

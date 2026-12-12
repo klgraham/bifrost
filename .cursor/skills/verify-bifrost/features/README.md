@@ -6,13 +6,18 @@ the matching feature file as the recipe.
 
 ## Baseline preconditions
 
-- Work in the clone / repo root (or `BIFROST_ROOT`).
-- Toolchain: `cargo`/`rustc` ≥ 1.87 (crate `rust-version`). Current checkout
-  was last proven on rustc 1.96.x.
-- Run `scripts/verify-bifrost.sh doctor` and require crate `bifrost-index@0.2.2`
+From the checkout root, use Rust 1.87 or newer. Run `bash scripts/setup.sh`
+once to populate the offline caches. Use a fresh ID for each verification run.
+
+```bash
+helper=.cursor/skills/verify-bifrost/scripts/verify-bifrost.sh
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+```
+
+- Run `"$helper" doctor` and require crate `bifrost-index@0.2.2`
   plus the v3 fixture SHA-256
   `70feb12b392eb223c79db095aabb0500b64ba7f1ddf1a2f6030d29aa499466ca`.
-- Run `scripts/verify-bifrost.sh launch --run-id $RUN_ID` so tests are compiled
+- Run `"$helper" launch --run-id "$RUN_ID"` so tests are compiled
   and `TMPDIR` is a disposable scratch directory.
 - Never write `.hnsw` files into the repo. Never enable `fiqa-prep`. Never run
   `benchmarks/competitors`.
@@ -22,13 +27,14 @@ the matching feature file as the recipe.
 ## Driving conventions
 
 - Start every recipe from a successful doctor + launch for this `RUN_ID`.
-- Drive through `verify-bifrost.sh`, which wraps `cargo test --all-features`.
+- Drive through `"$helper"`, which runs the Rust verifier. The commands below
+  omit the explicit `--manifest-path` recorded in each transcript.
 - Treat every test name and flag as literal.
 - Vectors passed to `insert`/`search` must be unit-normalized (`1 - dot`
   cosine). `bifrost::vector::cosine_similarity` is for arbitrary vectors and
   is not a substitute for normalizing before insert.
-- Restore nothing in the repo after a drive; tests use process-unique temp
-  files under `TMPDIR`. Do not remove proof artifacts during cleanup.
+- Run `"$helper" cleanup --run-id "$RUN_ID"` even after failure. It removes
+  the scratch directory recorded at launch and keeps the evidence.
 
 ## Proof and skip reporting
 

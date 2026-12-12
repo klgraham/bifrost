@@ -150,6 +150,8 @@ are not supported.
 
 For local and Codex cloud setup, including both benchmark crates, see
 [Bifrost development environment](docs/development-environment.md).
+The [verification skill](.cursor/skills/verify-bifrost/SKILL.md) uses a separate
+Rust tool to check the v3 fixture and record public API test results.
 
 ```bash
 cargo test --all-features

@@ -26,16 +26,16 @@ byte-for-byte stable.
 
 Preconditions:
 
-- `scripts/verify-bifrost.sh doctor` exited 0, including the 220-byte fixture SHA.
-- `scripts/verify-bifrost.sh launch --run-id $RUN_ID` compiled tests.
+- `"$helper" doctor` exited 0, including the 220-byte fixture SHA.
+- `"$helper" launch --run-id "$RUN_ID"` compiled tests.
 - Scratch `TMPDIR` is the launch scratch dir so `.hnsw` files never land in the repo.
 
 - **Load golden.** Drive persistence. Run
-  `scripts/verify-bifrost.sh drive persist-v3 --run-id $RUN_ID`.
+  `"$helper" drive persist-v3 --run-id "$RUN_ID"`.
   The helper runs
-  `cargo test --all-features --test interoperability -- --nocapture`
+  `cargo test --locked --all-features --test interoperability -- --nocapture`
   then
-  `cargo test --all-features --lib -- --nocapture save_and_load_round_trip`.
+  `cargo test --locked --all-features --lib -- --nocapture save_and_load_round_trip`.
   Exit code `0`. Transcript contains `test loads_v3_fixture ... ok`
   (`header().version` is `VERSION` (3), `node_count` is `3`, external ids
   `100`, `200`, `300`, vector 2 is `[-1.0, 0.0]`).

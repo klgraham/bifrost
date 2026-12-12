@@ -19,9 +19,10 @@ and quantization are **not** supported — do not invent those features.
 Competitor benches under `benchmarks/competitors` and the OpenAI FiQA fixture
 are out of scope (network, paid, extra native deps).
 
-Repo root is this checkout. Discover it the way the helper does: walk from
-the skill/script to `Cargo.toml`, or set `BIFROST_ROOT`. Read
-`features/README.md` before driving.
+Run from the checkout root on macOS or Linux. The launcher runs the separate
+Rust crate in `tools/verify-bifrost` through `scripts/cargo.sh`. Its first build
+may fetch locked dependencies. After [setup](../../../docs/development-environment.md),
+set `CARGO_NET_OFFLINE=true` to work offline. Read `features/README.md` first.
 
 Maintenance: keep this map honest with `/maintain-verification-skill`.
 
@@ -32,7 +33,7 @@ into the crate's `target/` and prepare an isolated scratch directory for any
 `.hnsw` files (`std::env::temp_dir()` honors `TMPDIR`).
 
 ```bash
-export BIFROST_VERIFY_RUN_ID="${BIFROST_VERIFY_RUN_ID:-$(date +%Y%m%dT%H%M%S)-$$}"
+export BIFROST_VERIFY_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 .cursor/skills/verify-bifrost/scripts/verify-bifrost.sh launch --run-id "$BIFROST_VERIFY_RUN_ID"
 ```
 
@@ -41,16 +42,16 @@ Ready when the helper exits 0 and stdout contains both:
 - `ok launch crate=bifrost-index@0.2.2`
 - `Finished \`test\` profile`
 
-Teardown is **Cleanup**, not a daemon kill. Cargo/rustc started by launch
-finish before the helper returns; if a PID is recorded in the run scratch
-(`cargo.pid`), cleanup kills **that PID only**.
+Use a fresh run ID each time. Launch refuses to overwrite evidence or adopt
+an existing scratch directory. To choose a new directory outside the checkout,
+set `BIFROST_VERIFY_SCRATCH` before launch. Later commands read the saved path.
 
 Never drive `target/` leftovers from a different crate. Doctor first when
 anything looks off.
 
 ## Doctor
 
-Read-only. Answers "is this checkout worth driving?"
+Doctor checks the checkout without running tests or creating run artifacts.
 
 ```bash
 .cursor/skills/verify-bifrost/scripts/verify-bifrost.sh doctor
@@ -72,22 +73,22 @@ Stdout ends with a single `ok doctor ...` line. Non-zero exit means do not drive
 
 ## Drive
 
-Harness: `scripts/verify-bifrost.sh` wrapping `cargo test --all-features`.
-Prefer the helper so `TMPDIR`, evidence paths, and filters stay consistent.
-Drive from repo root after a successful doctor and launch for this `RUN_ID`.
+After a successful launch, drive each feature once per run ID. Each drive
+rechecks the manifest, toolchain, and fixture. A missing test result fails the
+drive even if Cargo returns zero.
 
 ```bash
 .cursor/skills/verify-bifrost/scripts/verify-bifrost.sh drive <feature-id> --run-id "$BIFROST_VERIFY_RUN_ID"
 ```
 
-Mapped feature IDs and the cargo filters they run (libtest substring after `--`):
+The helper also passes `--manifest-path` for the selected checkout.
 
 | Feature file | feature-id | cargo invocation |
 | --- | --- | --- |
-| `features/insert-and-search.md` | `insert-and-search` | `cargo test --all-features --lib -- --nocapture insert_and_search cosine_distance_ranking_is_correct empty_and_single_vector_indexes` |
-| `features/persist-v3.md` | `persist-v3` | `cargo test --all-features --test interoperability -- --nocapture` then `cargo test --all-features --lib -- --nocapture save_and_load_round_trip` |
-| `features/api-errors.md` | `api-errors` | `cargo test --all-features --lib -- --nocapture dimension_mismatches_return_errors sparse_and_duplicate_external_ids invalid_configs_are_rejected` |
-| `features/batch-build.md` | `batch-build` | `cargo test --all-features --lib -- --nocapture build_batch_and_search` |
+| `features/insert-and-search.md` | `insert-and-search` | `cargo test --locked --all-features --lib -- --nocapture insert_and_search cosine_distance_ranking_is_correct empty_and_single_vector_indexes` |
+| `features/persist-v3.md` | `persist-v3` | `cargo test --locked --all-features --test interoperability -- --nocapture` then `cargo test --locked --all-features --lib -- --nocapture save_and_load_round_trip` |
+| `features/api-errors.md` | `api-errors` | `cargo test --locked --all-features --lib -- --nocapture dimension_mismatches_return_errors sparse_and_duplicate_external_ids invalid_configs_are_rejected` |
+| `features/batch-build.md` | `batch-build` | `cargo test --locked --all-features --lib -- --nocapture build_batch_and_search` |
 
 Public-API shape these tests exercise (do not replace with private graph setters):
 
@@ -121,7 +122,7 @@ Per drive, expect at least:
 - `<feature-id>/cargo-test.txt` — full cargo stdout+stderr
 - `<feature-id>/meta.json` — `feature_id`, cargo filters, exit code, rustc/cargo
   versions, scratch path, UTC timestamp
-- `run-state.env` — scratch path and any recorded child PID
+- `run-state.json` — run ID, repository root and scratch path
 
 Proof standards:
 
@@ -142,10 +143,11 @@ Proof standards:
 .cursor/skills/verify-bifrost/scripts/verify-bifrost.sh cleanup --run-id "$BIFROST_VERIFY_RUN_ID"
 ```
 
-Removes the disposable scratch directory (`TMPDIR` / `.hnsw` files) for this
-run. If `scratch/cargo.pid` exists and that PID is still alive, send `TERM`
-then `KILL` to **that PID only**. Never `pkill cargo`, never `killall rustc`,
-never kill by process name.
+Cleanup checks the run's ownership marker before removing its scratch directory.
+If Cargo is active, cleanup asks the running verifier to stop its own child
+with `TERM`, then `KILL` if needed, and waits for it to save the transcript.
+The scratch file `cargo.pid` is for diagnostics only. Never signal a PID from
+that file or kill processes by name.
 
 Cleanup **must not** delete `artifacts/`. After cleanup, confirm
 `artifacts/<run-id>/<feature-id>/cargo-test.txt` still exists.
@@ -155,18 +157,20 @@ Run cleanup after failed iterations too so crashed writers do not leave
 
 ## Helpers
 
-`scripts/verify-bifrost.sh` is executable. Invoke it from the repo root (or
-rely on `BIFROST_ROOT`):
+Use `BIFROST_ROOT` to check another checkout and save evidence there. For
+example, run a single drive with cleanup on exit from the current checkout.
 
 ```bash
-scripts/verify-bifrost.sh          # from .cursor/skills/verify-bifrost/
-# or
-.cursor/skills/verify-bifrost/scripts/verify-bifrost.sh doctor
-.cursor/skills/verify-bifrost/scripts/verify-bifrost.sh launch --run-id "$BIFROST_VERIFY_RUN_ID"
-.cursor/skills/verify-bifrost/scripts/verify-bifrost.sh drive insert-and-search --run-id "$BIFROST_VERIFY_RUN_ID"
-.cursor/skills/verify-bifrost/scripts/verify-bifrost.sh cleanup --run-id "$BIFROST_VERIFY_RUN_ID"
+(
+  set -e
+  helper=.cursor/skills/verify-bifrost/scripts/verify-bifrost.sh
+  export BIFROST_VERIFY_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  "$helper" doctor
+  trap '"$helper" cleanup' EXIT
+  "$helper" launch
+  "$helper" drive insert-and-search
+)
 ```
 
 `--run-id` may be omitted when `BIFROST_VERIFY_RUN_ID` is already exported.
-The script refuses to run if `Cargo.toml` is not this crate. It always sets
-`TMPDIR` to the per-run scratch dir before invoking cargo.
+The helper sets `TMPDIR` to the run's scratch directory for every Cargo test.
