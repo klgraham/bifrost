@@ -137,6 +137,10 @@ stream. A graph with no retired nodes is immediately reusable. An entirely
 retired graph produces an empty snapshot with no entry point. After compaction,
 ordinary search has the same graph-only behavior as a fresh index. Use
 `search_filtered(query, k, |_| true)` if you need to fill short results.
+As in a fresh build, one-sided pruning can leave a cluster of identical
+vectors unreachable. A rebuild can change which cluster the search reaches.
+Even a full result can miss a closer vector. The exact fallback runs only
+when the graph returns too few hits.
 
 ### Publication and buffered writes
 
