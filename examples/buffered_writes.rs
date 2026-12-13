@@ -9,7 +9,8 @@ use std::{
 };
 
 use bifrost::{
-    Config, ExternalId, HnswIndex, HnswSnapshot, Result, SearchHit, vector::cosine_distance,
+    Config, ExternalId, HnswIndex, HnswSnapshot, Result, SearchHit,
+    vector::{check_normalized_vector, cosine_distance},
 };
 
 const LIMIT: usize = 4;
@@ -28,17 +29,25 @@ struct Worker {
 }
 
 impl View {
-    fn try_append(&mut self, write: Write) -> std::result::Result<(), Write> {
+    // Return false when full so the caller can retry the write. Reject bad
+    // vectors before they affect search results or prevent a later fold.
+    fn try_append(&mut self, write: Write) -> Result<bool> {
+        if let Some(vector) = &write.1 {
+            check_normalized_vector(vector)?;
+        }
         if self.pending.len() == LIMIT {
-            return Err(write);
+            return Ok(false);
         }
         self.pending.push(write);
-        Ok(())
+        Ok(true)
     }
 
     fn search(&self, query: &Vector, k: usize) -> Result<Vec<SearchHit>> {
         // A later change to the same ID wins, even across a worker's cutoff.
-        let latest: BTreeMap<_, _> = self.pending.iter().copied().collect();
+        let mut latest = BTreeMap::new();
+        for &(id, vector) in &self.pending {
+            latest.insert(id, vector);
+        }
         let mut hits = self
             .base
             .search_filtered(query, k, |id| !latest.contains_key(&id))?;
@@ -122,11 +131,11 @@ fn main() -> Result<()> {
     };
     drop(index);
 
-    view.try_append((20, Some(north))).unwrap();
-    view.try_append((10, Some(east))).unwrap();
+    assert!(view.try_append((20, Some(north)))?);
+    assert!(view.try_append((10, Some(east)))?);
     let worker = view.fold();
-    view.try_append((20, Some(west))).unwrap();
-    view.try_append((30, None)).unwrap();
+    assert!(view.try_append((20, Some(west)))?);
+    assert!(view.try_append((30, None))?);
     let hits = view.search(&east, 3)?;
     assert_eq!(
         hits.iter().map(|h| (h.id, h.distance)).collect::<Vec<_>>(),
@@ -135,11 +144,14 @@ fn main() -> Result<()> {
 
     // At the limit apply backpressure. Wait for the worker, then retry
     // the unaccepted write. A service could instead tell its client to retry.
-    let deferred = view.try_append((50, Some(north))).unwrap_err();
-    assert!(view.publish(worker)?);
-    assert_eq!(view.pending.len(), 2);
-    assert_eq!(view.search(&east, 3)?, hits);
-    view.try_append(deferred).unwrap();
+    let write = (50, Some(north));
+    if !view.try_append(write)? {
+        assert!(view.publish(worker)?);
+        assert_eq!(view.pending.len(), 2);
+        assert_eq!(view.search(&east, 3)?, hits);
+        assert!(view.try_append(write)?);
+    }
+    assert_eq!(view.pending.len(), 3);
     let expected = view.search(&east, 3)?;
     assert_eq!(
         expected.iter().map(|h| h.id).collect::<Vec<_>>(),
@@ -152,7 +164,7 @@ fn main() -> Result<()> {
     assert!(!view.publish(stale)?);
     assert!(view.base.retired_len() > 0);
     let retry = view.compact();
-    view.try_append((10, None)).unwrap();
+    assert!(view.try_append((10, None))?);
     assert!(view.publish(retry)?);
     assert_eq!(view.base.retired_len(), 0);
     assert_eq!(view.search(&east, 1)?[0].id, 50);
@@ -162,4 +174,28 @@ fn main() -> Result<()> {
 #[test]
 fn buffered_search_and_publication() -> Result<()> {
     main()
+}
+
+#[test]
+fn invalid_vectors_never_enter_the_buffer() -> Result<()> {
+    let index = HnswIndex::new(Config {
+        dim: 2,
+        ..Config::default()
+    })?;
+    let mut view = View {
+        base: Arc::new(index.snapshot()),
+        pending: Vec::new(),
+    };
+    for bad in [[3., 0.], [f32::NAN, 0.]] {
+        assert!(matches!(
+            view.try_append((7, Some(bad))),
+            Err(bifrost::Error::InvalidVector(_))
+        ));
+    }
+    assert!(view.pending.is_empty());
+    assert!(view.try_append((7, Some([1., 0.])))?);
+    let worker = view.fold();
+    assert!(view.publish(worker)?);
+    assert_eq!(view.search(&[1., 0.], 1)?[0].id, 7);
+    Ok(())
 }
