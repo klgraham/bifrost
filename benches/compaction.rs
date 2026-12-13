@@ -16,15 +16,15 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 #[global_allocator]
 static ALLOC: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
-const LIVE: u32 = 4096;
-const WARMUP: u32 = 1024;
+const LIVE: u64 = 4096;
+const WARMUP: u64 = 1024;
 const BUDGET: usize = 16;
 const STEPS: usize = (LIVE as usize).div_ceil(BUDGET);
 const COMMITS_PER_STEP: usize = 4;
 type Vector = [f32; 32];
 
-fn vector(seed: u32) -> Vector {
-    let mut rng = ChaCha12Rng::seed_from_u64(seed.into());
+fn vector(seed: u64) -> Vector {
+    let mut rng = ChaCha12Rng::seed_from_u64(seed);
     let mut v: Vector = std::array::from_fn(|_| rng.random_range(-1.0..1.0));
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     for x in &mut v {
@@ -34,7 +34,7 @@ fn vector(seed: u32) -> Vector {
 }
 
 // The live IDs before commit i are i..i+LIVE.
-fn edit(batch: &mut HnswBatch, i: u32, new: &Vector, replacement: &Vector) -> Result<()> {
+fn edit(batch: &mut HnswBatch, i: u64, new: &Vector, replacement: &Vector) -> Result<()> {
     assert!(batch.remove(i)?);
     batch.insert(i + LIVE, new)?;
     batch.upsert(i + LIVE / 2, replacement)
@@ -112,13 +112,13 @@ fn report(name: &str, samples: &mut [Duration]) {
 }
 
 fn ordinary_inserts(base: &HnswSnapshot) -> Result<()> {
-    let input: [_; 128] = std::array::from_fn(|i| vector(200_000 + i as u32));
+    let input: [_; 128] = std::array::from_fn(|i| vector(200_000 + i as u64));
     let mut samples = [Duration::ZERO; 21];
     for sample in &mut samples {
         let start = Instant::now();
         let mut batch = base.begin_batch();
         for (i, v) in input.iter().enumerate() {
-            batch.insert(200_000 + i as u32, v)?;
+            batch.insert(200_000 + i as u64, v)?;
         }
         let candidate = batch.finish()?;
         *sample = start.elapsed();
@@ -135,7 +135,7 @@ fn foreground(base: &HnswSnapshot, label: &str, mut start_step: impl FnMut()) ->
     for step in 0..STEPS {
         start_step();
         for offset in 0..COMMITS_PER_STEP {
-            let i = WARMUP + (step * COMMITS_PER_STEP + offset) as u32;
+            let i = WARMUP + (step * COMMITS_PER_STEP + offset) as u64;
             let query = vector(300_000 + i);
             let start = Instant::now();
             let hits = current.search(black_box(&query), 10)?;

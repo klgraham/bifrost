@@ -4,12 +4,13 @@ use rpds::VectorSync;
 
 use crate::{Error, Result};
 
-/// Caller-facing identifier stored with each vector.
+/// Caller-facing identifier stored with each vector. All 64 bits are usable.
 ///
 /// Chosen by [`crate::HnswIndex::insert`]. [`crate::HnswIndex::build`] assigns
 /// dense values `0..n-1`. Each [`crate::HnswSnapshot`] has at most one live
 /// vector per ID, even when a replacement leaves older nodes in the graph.
-pub type ExternalId = u32;
+/// Convert a typed `u32` with `u64::from(id)` before inserting it.
+pub type ExternalId = u64;
 
 /// Dense internal node index, assigned in insertion order (`0..n-1`).
 ///
@@ -371,7 +372,7 @@ mod tests {
         let mut graph = Graph::new();
         for node in 0..3 {
             graph
-                .insert_node(node, node + 10, 1, node, Arc::default())
+                .insert_node(node, u64::from(node) + 10, 1, node, Arc::default())
                 .unwrap();
         }
         graph.add_edge(0, 0, 2).unwrap();
@@ -409,7 +410,7 @@ mod tests {
         let mut graph = Graph::new();
         for node in 0..4 {
             graph
-                .insert_node(node, node + 10, 0, node, Arc::default())
+                .insert_node(node, u64::from(node) + 10, 0, node, Arc::default())
                 .unwrap();
         }
         graph.add_edge(0, 0, 1).unwrap();

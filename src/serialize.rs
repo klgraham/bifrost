@@ -1,4 +1,4 @@
-//! HNSW `.hnsw` v2/v3 persistence.
+//! HNSW `.hnsw` v2/v3/v4 persistence.
 //!
 //! This module deliberately does not use Serde. The format is a fixed,
 //! cross-language byte layout with exact offsets, CRC coverage, mmap-backed
@@ -27,30 +27,32 @@ use crate::{
 
 /// Little-endian file magic: `0x484E_5357` (`HNSW`).
 pub const MAGIC: u32 = 0x484e_5357;
-/// Current `.hnsw` snapshot version written by [`crate::HnswIndex::save`].
-pub const VERSION: u16 = 3;
-/// Older snapshot version that [`load_file`] rewrites to [`VERSION`].
+/// Newest supported `.hnsw` version. [`HnswIndex::save`] writes v4 only when
+/// an external ID exceeds [`u32::MAX`]. Check [`Header::version`] for the
+/// actual file version.
+pub const VERSION: u16 = 4;
+const COMPACT_VERSION: u16 = 3;
+/// Older snapshot version that [`load_file`] rewrites to v3.
 ///
 /// A valid v2 file is migrated in place (temp + rename) before the mapping
-/// is returned. Other versions return [`Error::UnsupportedVersion`].
+/// is returned.
 pub(crate) const MIGRATABLE_VERSION: u16 = 2;
 /// Size of the encoded [`Header`] in bytes.
 pub(crate) const HEADER_SIZE: usize = 64;
-/// Size of one encoded [`NodeMeta`] in bytes.
-pub(crate) const NODE_META_SIZE: usize = 12;
+const V3_NODE_SIZE: usize = 12;
+const V4_NODE_SIZE: usize = 16;
 
 const CRC_OFFSET: usize = 38;
 
 /// Decoded `.hnsw` file header (64 bytes on disk).
 ///
-/// Field names match the v3 writer. The first four bytes of
-/// [`Header::reserved`] hold the v3 data-section CRC32; see
+/// The first four bytes of [`Header::reserved`] hold the data-section CRC32. See
 /// [`Header::stored_crc`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Header {
     /// Must equal [`MAGIC`] for the file to load.
     pub magic: u32,
-    /// Snapshot version. [`VERSION`] after a successful load (v2 is migrated).
+    /// Version 3 (32-bit IDs) or 4 (64-bit IDs). Valid v2 files migrate to v3.
     pub version: u16,
     /// Vector dimensionality ([`Config::dim`]).
     pub dim: u16,
@@ -72,7 +74,7 @@ pub struct Header {
     pub entry_level: u8,
     /// Allocated layer count. `0` when the snapshot is empty.
     pub layer_count: u8,
-    /// Trailing header bytes. The first four are the v3 little-endian CRC32
+    /// Trailing header bytes. The first four are the little-endian CRC32
     /// of the data section; the rest are written as zero.
     pub reserved: [u8; 24],
 }
@@ -98,7 +100,7 @@ impl Header {
 
     /// CRC32 stored in the first four bytes of [`Header::reserved`].
     ///
-    /// On v3 files this is the hash of every byte after the 64-byte header.
+    /// On v3 and v4 this is the hash of every byte after the 64-byte header.
     /// v2 files store zeros here and are migrated before this value is used.
     #[must_use]
     pub fn stored_crc(&self) -> u32 {
@@ -110,9 +112,19 @@ impl Header {
 struct Sections {
     vectors: Range<usize>,
     nodes: Range<usize>,
+    layout: NodeLayout,
     edge_offsets: Range<usize>,
     edge_lengths: Range<usize>,
     edges: Range<usize>,
+}
+
+impl Sections {
+    // Section bounds and the caller's node index have already been checked.
+    fn node(&self, data: &[u8], index: usize) -> NodeMeta {
+        let size = self.layout.size();
+        let start = self.nodes.start + index * size;
+        self.layout.decode(&data[start..start + size])
+    }
 }
 
 /// Validated, memory-mapped HNSW file.
@@ -160,8 +172,7 @@ impl LoadedHnsw {
         if node_index >= self.header.node_count {
             return None;
         }
-        let offset = self.sections.nodes.start + node_index as usize * NODE_META_SIZE;
-        Some(read_node(&self.mmap[offset..offset + NODE_META_SIZE]))
+        Some(self.sections.node(&self.mmap, node_index as usize))
     }
 
     /// Mapped vector for `node_index`, if the node exists and the span is valid.
@@ -435,13 +446,26 @@ pub(crate) fn save_file(index: &HnswIndex, path: impl AsRef<Path>) -> Result<()>
     let path = path.as_ref();
     let config = index.config();
     config.validate()?;
+    // The builder has one live ID per node. Its ordered map gives us the
+    // required width without another traversal of the graph.
+    let layout = match index.max_external_id() {
+        Some(id) if id > u64::from(u32::MAX) => NodeLayout::Wide,
+        _ => NodeLayout::Compact,
+    };
     let (edge_offsets, edge_lengths, edge_data) = build_edge_tables(index)?;
+    let tables = [edge_offsets.as_slice(), &edge_lengths, &edge_data];
     let mut hasher = Hasher::new();
-    update_data_crc(&mut hasher, index, &edge_offsets, &edge_lengths, &edge_data);
+    emit_data(index, layout, tables, |bytes| {
+        hasher.update(bytes);
+        Ok(())
+    })?;
 
     let mut header = Header {
         magic: MAGIC,
-        version: VERSION,
+        version: match layout {
+            NodeLayout::Compact => COMPACT_VERSION,
+            NodeLayout::Wide => VERSION,
+        },
         dim: config.dim,
         node_count: index.graph().node_count(),
         m: config.m,
@@ -458,16 +482,7 @@ pub(crate) fn save_file(index: &HnswIndex, path: impl AsRef<Path>) -> Result<()>
 
     replace_file(path, |writer| {
         writer.write_all(&encode_header(&header))?;
-        for &value in index.graph().vectors() {
-            writer.write_all(&value.to_bits().to_le_bytes())?;
-        }
-        for node in index.graph().nodes() {
-            writer.write_all(&encode_node(node))?;
-        }
-        write_u32_values(writer, &edge_offsets)?;
-        write_u32_values(writer, &edge_lengths)?;
-        write_u32_values(writer, &edge_data)?;
-        Ok(())
+        emit_data(index, layout, tables, |bytes| writer.write_all(bytes))
     })
 }
 
@@ -475,7 +490,7 @@ pub(crate) fn save_file(index: &HnswIndex, path: impl AsRef<Path>) -> Result<()>
 /// writer invariants (unique IDs, packed vector offsets, sorted unique edges).
 ///
 /// Equivalent to [`LoadedHnsw::open`]. The mapping can be searched in place.
-/// Valid v2 files are rewritten to v3 before the mapping is returned.
+/// Versions 3 and 4 map directly. Valid v2 files are rewritten to v3 first.
 ///
 /// The file is opened read-only. Do not mutate it while the returned
 /// [`LoadedHnsw`] is alive; see that type for the mapping contract.
@@ -496,37 +511,28 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<LoadedHnsw> {
         if header.magic != MAGIC {
             return Err(Error::InvalidMagic);
         }
-        if header.version != VERSION && header.version != MIGRATABLE_VERSION {
-            return Err(Error::UnsupportedVersion {
-                expected: VERSION,
-                actual: header.version,
-            });
-        }
         let sections = parse_sections(&mmap, &header)?;
 
-        match header.version {
-            VERSION => {
-                let actual = crc32fast::hash(&mmap[HEADER_SIZE..]);
-                let expected = header.stored_crc();
-                if actual != expected {
-                    return Err(Error::CrcMismatch { expected, actual });
-                }
-                validate(&mmap, &header, &sections)?;
-                return Ok(LoadedHnsw {
-                    mmap,
-                    header,
-                    sections,
-                    check_vectors: false,
-                });
+        if header.version != MIGRATABLE_VERSION {
+            let actual = crc32fast::hash(&mmap[HEADER_SIZE..]);
+            let expected = header.stored_crc();
+            if actual != expected {
+                return Err(Error::CrcMismatch { expected, actual });
             }
-            MIGRATABLE_VERSION => {
-                validate(&mmap, &header, &sections)?;
-                let temporary = write_v3_migration(path, &mmap, header)?;
-                drop(mmap);
-                commit_temporary(temporary, path)?;
-            }
-            _ => unreachable!("version was checked before section parsing"),
         }
+        validate(&mmap, &header, &sections)?;
+        if header.version == MIGRATABLE_VERSION {
+            let temporary = write_v3_migration(path, &mmap, header)?;
+            drop(mmap);
+            commit_temporary(temporary, path)?;
+            continue;
+        }
+        return Ok(LoadedHnsw {
+            mmap,
+            header,
+            sections,
+            check_vectors: false,
+        });
     }
 }
 
@@ -555,29 +561,23 @@ fn build_edge_tables(index: &HnswIndex) -> Result<(Vec<u32>, Vec<u32>, Vec<u32>)
     Ok((offsets, lengths, edges))
 }
 
-fn update_data_crc(
-    hasher: &mut Hasher,
+// Hash and write exactly the same byte stream, including the chosen ID width.
+fn emit_data(
     index: &HnswIndex,
-    offsets: &[u32],
-    lengths: &[u32],
-    edges: &[u32],
-) {
+    layout: NodeLayout,
+    tables: [&[u32]; 3],
+    mut emit: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<()> {
     for &value in index.graph().vectors() {
-        hasher.update(&value.to_bits().to_le_bytes());
+        emit(&value.to_le_bytes())?;
     }
     for node in index.graph().nodes() {
-        hasher.update(&encode_node(node));
+        emit(&layout.encode(node)?[..layout.size()])?;
     }
-    for values in [offsets, lengths, edges] {
+    for values in tables {
         for &value in values {
-            hasher.update(&value.to_le_bytes());
+            emit(&value.to_le_bytes())?;
         }
-    }
-}
-
-fn write_u32_values(writer: &mut impl Write, values: &[u32]) -> Result<()> {
-    for &value in values {
-        writer.write_all(&value.to_le_bytes())?;
     }
     Ok(())
 }
@@ -622,28 +622,70 @@ fn decode_header(bytes: &[u8]) -> Header {
     }
 }
 
-fn encode_node(node: NodeMeta) -> [u8; NODE_META_SIZE] {
-    let mut bytes = [0; NODE_META_SIZE];
-    bytes[..4].copy_from_slice(&node.external_id.to_le_bytes());
-    bytes[4] = node.level;
-    bytes[8..12].copy_from_slice(&node.vector_offset.to_le_bytes());
-    bytes
+// Both layouts end with a level, three padding bytes and a u32 vector offset.
+#[derive(Clone, Copy, Debug)]
+enum NodeLayout {
+    Compact,
+    Wide,
 }
 
-fn read_node(bytes: &[u8]) -> NodeMeta {
-    NodeMeta {
-        external_id: read_u32(&bytes[..4]),
-        level: bytes[4],
-        vector_offset: read_u32(&bytes[8..12]),
+impl NodeLayout {
+    fn size(self) -> usize {
+        match self {
+            Self::Compact => V3_NODE_SIZE,
+            Self::Wide => V4_NODE_SIZE,
+        }
+    }
+
+    fn encode(self, node: NodeMeta) -> Result<[u8; V4_NODE_SIZE]> {
+        let mut bytes = [0; V4_NODE_SIZE];
+        let (id, fields) = bytes[..self.size()].split_at_mut(self.size() - 8);
+        match self {
+            Self::Compact => {
+                let value = u32::try_from(node.external_id)
+                    .map_err(|_| Error::CapacityExceeded("v3 external ID"))?;
+                id.copy_from_slice(&value.to_le_bytes());
+            }
+            Self::Wide => id.copy_from_slice(&node.external_id.to_le_bytes()),
+        }
+        fields[0] = node.level;
+        fields[4..].copy_from_slice(&node.vector_offset.to_le_bytes());
+        Ok(bytes)
+    }
+
+    fn decode(self, bytes: &[u8]) -> NodeMeta {
+        let (id, fields) = bytes.split_at(self.size() - 8);
+        NodeMeta {
+            external_id: match self {
+                Self::Compact => u64::from(read_u32(id)),
+                Self::Wide => u64::from_le_bytes(id.try_into().expect("eight-byte ID")),
+            },
+            level: fields[0],
+            vector_offset: read_u32(&fields[4..]),
+        }
     }
 }
 
 fn parse_sections(data: &[u8], header: &Header) -> Result<Sections> {
+    let layout = match header.version {
+        MIGRATABLE_VERSION | COMPACT_VERSION => NodeLayout::Compact,
+        VERSION => NodeLayout::Wide,
+        actual => {
+            return Err(Error::UnsupportedVersion {
+                expected: VERSION,
+                actual,
+            });
+        }
+    };
     validate_header(header)?;
     let mut offset = HEADER_SIZE;
-    let vector_bytes = checked_product(&[header.node_count as usize, usize::from(header.dim), 4])?;
+    let elements = header
+        .node_count
+        .checked_mul(u32::from(header.dim))
+        .ok_or(Error::InvalidFile("vector offset overflow"))?;
+    let vector_bytes = checked_product(&[elements as usize, 4])?;
     let vectors = take_range(data.len(), &mut offset, vector_bytes)?;
-    let node_bytes = checked_product(&[header.node_count as usize, NODE_META_SIZE])?;
+    let node_bytes = checked_product(&[header.node_count as usize, layout.size()])?;
     let nodes = take_range(data.len(), &mut offset, node_bytes)?;
     let slots = checked_product(&[header.node_count as usize, usize::from(header.layer_count)])?;
     let table_bytes = checked_product(&[slots, 4])?;
@@ -656,6 +698,7 @@ fn parse_sections(data: &[u8], header: &Header) -> Result<Sections> {
     Ok(Sections {
         vectors,
         nodes,
+        layout,
         edge_offsets,
         edge_lengths,
         edges,
@@ -699,8 +742,7 @@ fn validate(data: &[u8], header: &Header, sections: &Sections) -> Result<()> {
     let mut seen_ids = HashSet::with_capacity(node_count);
     let mut vector_offsets = Vec::with_capacity(node_count);
     for node_index in 0..node_count {
-        let start = sections.nodes.start + node_index * NODE_META_SIZE;
-        let node = read_node(&data[start..start + NODE_META_SIZE]);
+        let node = sections.node(data, node_index);
         if node.level >= header.layer_count || node.level > header.max_level {
             return Err(Error::InvalidFile("node level is out of range"));
         }
@@ -717,8 +759,7 @@ fn validate(data: &[u8], header: &Header, sections: &Sections) -> Result<()> {
     }
 
     if header.node_count > 0 {
-        let start = sections.nodes.start + header.entry_point as usize * NODE_META_SIZE;
-        let entry = read_node(&data[start..start + NODE_META_SIZE]);
+        let entry = sections.node(data, header.entry_point as usize);
         if entry.level < header.entry_level {
             return Err(Error::InvalidFile(
                 "entry point does not exist at entry_level",
@@ -740,6 +781,7 @@ fn validate(data: &[u8], header: &Header, sections: &Sections) -> Result<()> {
     }
 
     let edge_count = sections.edges.len() / 4;
+    let mut next_edge = 0;
     for level in 0..layer_count {
         for node_index in 0..node_count {
             let slot = level * node_count + node_index;
@@ -751,11 +793,16 @@ fn validate(data: &[u8], header: &Header, sections: &Sections) -> Result<()> {
             if end > edge_count {
                 return Err(Error::InvalidFile("edge span is out of range"));
             }
-            let node_start = sections.nodes.start + node_index * NODE_META_SIZE;
-            let node = read_node(&data[node_start..node_start + NODE_META_SIZE]);
+            let node = sections.node(data, node_index);
             if level > usize::from(node.level) && edge_length != 0 {
                 return Err(Error::InvalidFile("node has edges above its level"));
             }
+            // Every slot starts where the previous list ended, including
+            // empty slots. A valid CRC alone cannot prove these lengths.
+            if edge_offset != next_edge {
+                return Err(Error::InvalidFile("overlapping or gapped edge spans"));
+            }
+            next_edge = end;
             let mut previous = None;
             for edge_index in edge_offset..end {
                 let byte_offset = sections.edges.start + edge_index * 4;
@@ -769,6 +816,9 @@ fn validate(data: &[u8], header: &Header, sections: &Sections) -> Result<()> {
                 previous = Some(neighbor);
             }
         }
+    }
+    if next_edge != edge_count {
+        return Err(Error::InvalidFile("trailing edge data"));
     }
     Ok(())
 }
@@ -799,7 +849,7 @@ fn take_range(file_size: usize, offset: &mut usize, length: usize) -> Result<Ran
 }
 
 fn write_v3_migration(path: &Path, data: &[u8], mut header: Header) -> Result<PathBuf> {
-    header.version = VERSION;
+    header.version = COMPACT_VERSION;
     header.reserved = [0; 24];
     header.reserved[..4].copy_from_slice(&crc32fast::hash(&data[HEADER_SIZE..]).to_le_bytes());
     write_temporary(path, |writer| {
@@ -910,7 +960,7 @@ mod tests {
         reserved[..4].copy_from_slice(&0x1234_5678_u32.to_le_bytes());
         let header = Header {
             magic: MAGIC,
-            version: VERSION,
+            version: COMPACT_VERSION,
             dim: 384,
             node_count: 7,
             m: 16,
@@ -941,7 +991,7 @@ mod tests {
         let index = fixture_index();
         save_file(&index, &path).unwrap();
         let loaded = load_file(&path).unwrap();
-        assert_eq!(loaded.header().version, VERSION);
+        assert_eq!(loaded.header().version, COMPACT_VERSION);
         assert_eq!(loaded.header().node_count, 3);
         for node in 0..index.len() as NodeIndex {
             assert_eq!(loaded.node(node), index.node(node));
@@ -996,6 +1046,7 @@ mod tests {
         index.save(&path).unwrap();
         let loaded = load_file(&path).unwrap();
         assert!(loaded.is_empty());
+        assert_eq!(loaded.header().version, COMPACT_VERSION);
         assert!(loaded.search(&[1.0, 0.0], 5).unwrap().is_empty());
         drop(loaded);
         fs::remove_file(path).unwrap();
@@ -1012,7 +1063,7 @@ mod tests {
         bytes[CRC_OFFSET..CRC_OFFSET + 24].fill(0);
         fs::write(&path, bytes).unwrap();
         let loaded = load_file(&path).unwrap();
-        assert_eq!(loaded.header().version, VERSION);
+        assert_eq!(loaded.header().version, COMPACT_VERSION);
         assert_eq!(loaded.search(&[0.0, 1.0], 2).unwrap(), expected);
         drop(loaded);
         fs::remove_file(path).unwrap();
@@ -1036,7 +1087,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            index.insert(id as u32, vector).unwrap();
+            index.insert(id as u64, vector).unwrap();
         }
         let query = [1.0, 0.0, 0.0, 0.0];
         let live = index.search(&query, 4).unwrap();
@@ -1084,10 +1135,10 @@ mod tests {
         bytes[CRC_OFFSET..CRC_OFFSET + 24].fill(0);
         fs::write(&path, bytes).unwrap();
         let loaded = load_file(&path).unwrap();
-        assert_eq!(loaded.header().version, VERSION);
+        assert_eq!(loaded.header().version, COMPACT_VERSION);
         drop(loaded);
         let migrated = fs::read(&path).unwrap();
-        assert_eq!(read_u16(&migrated[4..6]), VERSION);
+        assert_eq!(read_u16(&migrated[4..6]), COMPACT_VERSION);
         assert_eq!(
             read_u32(&migrated[CRC_OFFSET..CRC_OFFSET + 4]),
             crc32fast::hash(&migrated[HEADER_SIZE..])
@@ -1184,7 +1235,7 @@ mod tests {
         let header = decode_header(&bytes[..HEADER_SIZE]);
         let node_count = header.node_count as usize;
         let slots = node_count * usize::from(header.layer_count);
-        let offsets = node_section_start(&header) + node_count * NODE_META_SIZE;
+        let offsets = node_section_start(&header) + node_count * V3_NODE_SIZE;
         let lengths = offsets + slots * 4;
         let edges = lengths + slots * 4;
         for slot in 0..slots {
@@ -1206,7 +1257,7 @@ mod tests {
         let header = decode_header(&bytes[..HEADER_SIZE]);
         assert!(header.entry_level > 0);
         let nodes = node_section_start(&header);
-        let entry = nodes + header.entry_point as usize * NODE_META_SIZE;
+        let entry = nodes + header.entry_point as usize * V3_NODE_SIZE;
         bytes[entry + 4] = header.entry_level.saturating_sub(1);
         refresh_crc(&mut bytes);
         fs::write(&path, bytes).unwrap();
@@ -1227,7 +1278,7 @@ mod tests {
         let header = decode_header(&bytes[..HEADER_SIZE]);
         let nodes = node_section_start(&header);
         let first_id = read_u32(&bytes[nodes..nodes + 4]);
-        bytes[nodes + NODE_META_SIZE..nodes + NODE_META_SIZE + 4]
+        bytes[nodes + V3_NODE_SIZE..nodes + V3_NODE_SIZE + 4]
             .copy_from_slice(&first_id.to_le_bytes());
         refresh_crc(&mut bytes);
         fs::write(&path, bytes).unwrap();
@@ -1245,7 +1296,7 @@ mod tests {
         let mut bytes = fs::read(&overlap_path).unwrap();
         let header = decode_header(&bytes[..HEADER_SIZE]);
         let nodes = node_section_start(&header);
-        bytes[nodes + NODE_META_SIZE + 8..nodes + NODE_META_SIZE + 12]
+        bytes[nodes + V3_NODE_SIZE + 8..nodes + V3_NODE_SIZE + 12]
             .copy_from_slice(&0_u32.to_le_bytes());
         refresh_crc(&mut bytes);
         fs::write(&overlap_path, bytes).unwrap();
@@ -1260,7 +1311,7 @@ mod tests {
         let mut bytes = fs::read(&gap_path).unwrap();
         let header = decode_header(&bytes[..HEADER_SIZE]);
         let nodes = node_section_start(&header);
-        bytes[nodes + NODE_META_SIZE + 8..nodes + NODE_META_SIZE + 12]
+        bytes[nodes + V3_NODE_SIZE + 8..nodes + V3_NODE_SIZE + 12]
             .copy_from_slice(&1_u32.to_le_bytes());
         refresh_crc(&mut bytes);
         fs::write(&gap_path, bytes).unwrap();
@@ -1338,7 +1389,7 @@ mod tests {
         let mut bytes = fs::read(&span_path).unwrap();
         let header = decode_header(&bytes[..HEADER_SIZE]);
         let nodes = HEADER_SIZE + header.node_count as usize * usize::from(header.dim) * 4;
-        let offsets = nodes + header.node_count as usize * NODE_META_SIZE;
+        let offsets = nodes + header.node_count as usize * V3_NODE_SIZE;
         bytes[offsets..offsets + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         refresh_crc(&mut bytes);
         fs::write(&span_path, bytes).unwrap();
@@ -1351,7 +1402,7 @@ mod tests {
         let header = decode_header(&bytes[..HEADER_SIZE]);
         let nodes = HEADER_SIZE + header.node_count as usize * usize::from(header.dim) * 4;
         let slots = header.node_count as usize * usize::from(header.layer_count);
-        let offsets = nodes + header.node_count as usize * NODE_META_SIZE;
+        let offsets = nodes + header.node_count as usize * V3_NODE_SIZE;
         let lengths = offsets + slots * 4;
         let slot = header.node_count as usize + 1;
         bytes[offsets + slot * 4..offsets + slot * 4 + 4].copy_from_slice(&0_u32.to_le_bytes());

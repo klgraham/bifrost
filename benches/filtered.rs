@@ -6,7 +6,7 @@ use chacha20::ChaCha12Rng;
 use rand::{RngExt, SeedableRng};
 
 const DIM: usize = 32;
-const COUNT: u32 = 4096;
+const COUNT: u64 = 4096;
 const QUERIES: usize = 128;
 const K: usize = 10;
 
@@ -40,11 +40,11 @@ fn main() -> Result<()> {
     let mut batch = index.snapshot().begin_batch();
     for (id, row) in rows.iter_mut().enumerate() {
         if id % 11 == 0 {
-            assert!(batch.remove(id as u32)?);
+            assert!(batch.remove(id as u64)?);
             *row = None;
         } else if id % 7 == 0 {
             let v = vector(&mut rng);
-            batch.upsert(id as u32, &v)?;
+            batch.upsert(id as u64, &v)?;
             *row = Some(v);
         }
     }
@@ -67,7 +67,7 @@ fn main() -> Result<()> {
             let mask: Vec<_> = (0..COUNT)
                 .map(|_| masks.random_range(0..10000) < rate)
                 .collect();
-            let allow = |id: u32| mask[id as usize];
+            let allow = |id: u64| mask[id as usize];
             let start = Instant::now();
             let result = snapshot.search_filtered_with_stats(black_box(query), K, allow)?;
             elapsed.push(start.elapsed().as_secs_f64() * 1e6);
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
             for (id, row) in rows.iter().enumerate() {
                 if let Some(v) = row.as_ref().filter(|_| mask[id]) {
                     exact.push(SearchHit {
-                        id: id as u32,
+                        id: id as u64,
                         distance: cosine_distance(v, query)?,
                     });
                 }

@@ -260,7 +260,7 @@ fn main() -> Result<()> {
             ours.search(query, parameters.k)
                 .expect("Bifrost search failed")
                 .into_iter()
-                .map(|hit| hit.id)
+                .map(|hit| u32::try_from(hit.id).expect("benchmark IDs must fit in u32"))
                 .collect()
         });
         let upstream_search = measure_search(queries, parameters.repetitions, |query| {
@@ -664,7 +664,7 @@ fn build_ours(vectors: &[Vec<f32>], parameters: Parameters) -> HnswIndex {
     .expect("valid Bifrost benchmark configuration");
     for (id, vector) in vectors.iter().enumerate() {
         index
-            .insert(id as u32, vector)
+            .insert(id as u64, vector)
             .expect("Bifrost insertion failed");
     }
     index

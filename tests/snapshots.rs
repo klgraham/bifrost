@@ -2,12 +2,12 @@ use std::{sync::Barrier, thread};
 
 use bifrost::{Config, Error, HnswIndex, HnswSnapshot, NodeMeta};
 
-fn vector(id: u32) -> [f32; 2] {
+fn vector(id: u64) -> [f32; 2] {
     let angle = id as f32 * 0.67;
     [angle.cos(), angle.sin()]
 }
 
-fn writer(count: u32) -> HnswIndex {
+fn writer(count: u64) -> HnswIndex {
     let mut index = HnswIndex::new(Config {
         dim: 2,
         m: 4,
@@ -120,7 +120,7 @@ fn old_readers_keep_their_topology_and_hits_across_branches() {
     assert_eq!(after.entry_level(), 6);
     assert!((0..2).any(|node| before.edges(0, node) != after.edges(0, node)));
     for node in 2..130 {
-        assert_eq!(after.node(node).unwrap().external_id, node + 999);
+        assert_eq!(after.node(node).unwrap().external_id, u64::from(node) + 999);
     }
     assert_eq!(after.search(&query, 1).unwrap()[0].id, 1001);
     assert_eq!(topology(&before), original);
@@ -171,7 +171,7 @@ fn aborted_batches_cannot_publish_a_prefix_and_retries_match_fresh_construction(
     // An application can also drop a finished candidate if its commit fails.
     let extend = |from: &HnswSnapshot, end| {
         let mut batch = from.begin_batch();
-        for id in from.len() as u32..end {
+        for id in from.len() as u64..end {
             batch.insert(id, &vector(id)).unwrap();
         }
         batch.finish().unwrap()
@@ -192,15 +192,49 @@ fn aborted_batches_cannot_publish_a_prefix_and_retries_match_fresh_construction(
 }
 
 #[test]
+fn low_bit_collisions_stay_independent_across_batches_and_compaction() -> bifrost::Result<()> {
+    let high = (1_u64 << 32) + 7;
+    let east = [1., 0.];
+    let west = [-1., 0.];
+    let mut index = writer(0);
+    index.insert(7, &east)?;
+    index.insert(high, &west)?;
+    let before = index.snapshot();
+    let original = topology(&before);
+    assert!(matches!(index.insert(high, &east), Err(Error::DuplicateExternalId(id)) if id == high));
+    assert_eq!(topology(&index.snapshot()), original);
+
+    let mut batch = before.begin_batch();
+    batch.upsert(high, &east)?;
+    assert!(batch.remove(7)?);
+    batch.insert(7, &west)?;
+    let after = batch.finish()?;
+    let mut job = after.begin_compaction();
+    assert!(job.step(1)?.is_none());
+    let compact = job.step(1)?.unwrap();
+    for view in [&after, &compact] {
+        assert_eq!(view.search(&east, 1)?[0].id, high);
+        assert_eq!(
+            view.search_filtered(&east, 1, |id| id == 7)?[0].distance,
+            2.
+        );
+        assert_eq!(view.search_filtered(&east, 2, |id| id == high)?[0].id, high);
+    }
+    assert_eq!(before.search(&east, 1)?[0].id, 7);
+    assert_eq!(before.search(&west, 1)?[0].id, high);
+    Ok(())
+}
+
+#[test]
 fn empty_batch_and_first_insert_are_independent() {
     let base = writer(0).snapshot();
     let empty = base.begin_batch().finish().unwrap();
     assert!(empty.is_empty());
     assert!(empty.search(&vector(0), 10).unwrap().is_empty());
     let mut batch = empty.begin_batch();
-    batch.insert(u32::MAX, &vector(0)).unwrap();
+    batch.insert(u64::MAX, &vector(0)).unwrap();
     let after = batch.finish().unwrap();
-    assert_eq!(after.search(&vector(0), 1).unwrap()[0].id, u32::MAX);
+    assert_eq!(after.search(&vector(0), 1).unwrap()[0].id, u64::MAX);
     assert!(empty.is_empty());
     assert!(base.is_empty());
 }

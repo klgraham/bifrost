@@ -451,20 +451,24 @@ impl HnswIndex {
     /// # Ok::<(), bifrost::Error>(())
     /// ```
     pub fn build(&mut self, vectors: &[&[f32]]) -> Result<()> {
-        for (index, vector) in vectors.iter().enumerate() {
-            let id = u32::try_from(index).map_err(|_| Error::CapacityExceeded("external ID"))?;
+        for (id, vector) in (0..).zip(vectors) {
             self.insert(id, vector)?;
         }
         Ok(())
     }
 
     /// Writes a validated `.hnsw` snapshot that can be searched later without
-    /// re-inserting vectors.
+    /// re-inserting vectors. Uses v3 if all external IDs fit in `u32` and
+    /// v4 otherwise. Readers that only support v3 cannot open v4 files.
     ///
     /// The write uses a same-directory temporary file, `sync_all`, and
     /// `rename`, so a crash mid-save cannot truncate a previous good file.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         crate::serialize::save_file(self, path)
+    }
+
+    pub(crate) fn max_external_id(&self) -> Option<ExternalId> {
+        self.state.external_to_internal.last().map(|(&id, _)| id)
     }
 
     /// Number of inserted vectors.
@@ -1191,7 +1195,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            index.insert(id as u32, vector).unwrap();
+            index.insert(id as u64, vector).unwrap();
         }
         let result = index.search(&[1.0, 0.0, 0.0, 0.0], 4).unwrap();
         assert_eq!(result.first().unwrap().id, 0);
@@ -1218,8 +1222,8 @@ mod tests {
             .iter()
             .enumerate()
         {
-            left.insert(id as u32, vector).unwrap();
-            right.insert(id as u32, vector).unwrap();
+            left.insert(id as u64, vector).unwrap();
+            right.insert(id as u64, vector).unwrap();
         }
         assert_eq!(left.len(), right.len());
         for node in 0..left.len() as NodeIndex {
@@ -1443,7 +1447,7 @@ mod tests {
             .iter()
             .enumerate()
         {
-            index.insert(id as u32, vector).unwrap();
+            index.insert(id as u64, vector).unwrap();
         }
         for level in 0..index.layer_count() {
             for node in 0..index.len() as NodeIndex {
@@ -1502,7 +1506,7 @@ mod tests {
             .iter()
             .enumerate()
         {
-            index.insert(id as u32, vector).unwrap();
+            index.insert(id as u64, vector).unwrap();
         }
         assert_eq!(index.config().ef_search, 1);
         index.set_ef_search(4).unwrap();
@@ -1760,7 +1764,7 @@ mod tests {
     fn failure_after_reverse_prune_aborts_the_entire_branch() {
         let mut index = heuristic_index();
         for (id, angle) in [0.0, 80.0, -80.0, 30.0].into_iter().enumerate() {
-            index.insert(id as u32, &unit_at(angle)).unwrap();
+            index.insert(id as u64, &unit_at(angle)).unwrap();
         }
         let base = index.snapshot();
         let before = snapshot(&index);
@@ -1841,11 +1845,12 @@ mod tests {
                 base.graph.vector(node),
                 after.graph.vector(node)
             ));
+            let meta = base.node(node).unwrap();
             assert!(std::ptr::eq(
-                base.external_to_internal.get(&node).unwrap(),
-                after.external_to_internal.get(&node).unwrap(),
+                base.external_to_internal.get(&meta.external_id).unwrap(),
+                after.external_to_internal.get(&meta.external_id).unwrap(),
             ));
-            for level in 0..=base.node(node).unwrap().level {
+            for level in 0..=meta.level {
                 let old = base.graph.edge_list(level, node).unwrap();
                 let new = after.graph.edge_list(level, node).unwrap();
                 if Arc::ptr_eq(old, new) {
@@ -1905,7 +1910,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut index = HnswIndex::new(config).unwrap();
         for (id, vector) in vectors.iter().enumerate() {
-            index.insert(id as u32, vector).unwrap();
+            index.insert(id as u64, vector).unwrap();
         }
 
         let mut recalled = 0;
@@ -1920,7 +1925,7 @@ mod tests {
             let mut exact = vectors
                 .iter()
                 .enumerate()
-                .map(|(id, vector)| (id as u32, cosine_distance_unchecked(vector, &query)))
+                .map(|(id, vector)| (id as u64, cosine_distance_unchecked(vector, &query)))
                 .collect::<Vec<_>>();
             exact.sort_by(|left, right| {
                 left.1

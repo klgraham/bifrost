@@ -21,7 +21,7 @@ fn base() -> Result<HnswSnapshot> {
     })?;
     index.insert(8, &NORTH)?;
     index.insert(0, &EAST)?;
-    index.insert(u32::MAX, &WEST)?;
+    index.insert(u64::MAX, &WEST)?;
     assert_eq!(index.entry_point(), Some(0));
     let mut batch = index.snapshot().begin_batch();
     batch.remove(8)?;
@@ -108,7 +108,7 @@ fn steps_are_bounded_and_cancellable_even_with_a_removed_entry() -> Result<()> {
 #[test]
 fn retiring_every_node_clears_the_entry_and_allows_reinsertion() -> Result<()> {
     let mut batch = base()?.begin_batch();
-    for id in [0, 42, u32::MAX] {
+    for id in [0, 42, u64::MAX] {
         assert!(batch.remove(id)?);
     }
     let source = batch.finish()?;
@@ -165,7 +165,7 @@ fn stale_worker_retries_without_losing_a_concurrent_commit() -> Result<()> {
     let hits = current.search(&EAST, 3)?;
     assert_eq!(
         hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
-        [99, 0, u32::MAX]
+        [99, 0, u64::MAX]
     );
     assert_eq!(hits[1].distance, 1.);
     assert_eq!(reader.search(&EAST, 3)?, old);

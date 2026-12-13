@@ -428,7 +428,7 @@ mod tests {
             graph
                 .insert_node(
                     index as u32,
-                    index as u32 + 10,
+                    index as u64 + 10,
                     0,
                     (index * D) as u32,
                     vector.as_slice().into(),

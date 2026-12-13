@@ -43,12 +43,12 @@ pub enum Error {
     /// The payload is the colliding ID. [`crate::HnswIndex::build`] assigns
     /// `0..n-1` and is for an empty index; a second `build` or `build` after
     /// `insert(0, …)` fails here. Choose a free ID, or call `insert` to append.
-    DuplicateExternalId(u32),
+    DuplicateExternalId(crate::ExternalId),
     /// An in-memory or on-disk count cannot be stored in `u32`.
     ///
     /// The graph may hold [`u32::MAX`] nodes (`0..=u32::MAX - 1`). A further
-    /// insert, a `build` ID that does not fit in `u32`, or a vector/edge table
-    /// that would overflow `u32` returns this. The payload names the quantity.
+    /// insert or a vector/edge table that would overflow `u32` returns this.
+    /// The payload names the quantity.
     /// The index is unchanged; split the data or use another index.
     CapacityExceeded(&'static str),
     /// A node index is missing from the graph, or is not a valid search entry.
@@ -71,15 +71,13 @@ pub enum Error {
     /// The path is not a Bifrost `.hnsw` snapshot, or it is corrupt before the
     /// magic. Open a file written by [`crate::HnswIndex::save`].
     InvalidMagic,
-    /// The snapshot version is neither [`crate::VERSION`] nor the
-    /// migratable predecessor (2).
+    /// The snapshot version is unsupported.
     ///
-    /// `expected` is the current writer version. `actual` is the file's
-    /// version. Valid v2 files are rewritten to v3 on load; other versions
-    /// cannot be opened. Rebuild the index with this crate, or use a matching
-    /// reader.
+    /// `expected` is the newest supported version ([`crate::VERSION`]).
+    /// `actual` is the file's version. The reader maps v3 and v4 directly
+    /// and migrates valid v2 files to v3.
     UnsupportedVersion { expected: u16, actual: u16 },
-    /// The v3 data-section CRC32 does not match [`crate::Header::stored_crc`].
+    /// The data-section CRC32 does not match [`crate::Header::stored_crc`].
     ///
     /// `expected` is the header value; `actual` is the hash of bytes after
     /// the 64-byte header. The file was truncated or overwritten in place.
@@ -115,7 +113,7 @@ impl fmt::Display for Error {
             Self::InvalidMagic => write!(f, "invalid HNSW file magic"),
             Self::UnsupportedVersion { expected, actual } => write!(
                 f,
-                "unsupported HNSW file version {actual}; expected {expected}"
+                "unsupported HNSW file version {actual} (newest supported version {expected})"
             ),
             Self::CrcMismatch { expected, actual } => write!(
                 f,
