@@ -122,7 +122,7 @@ impl Graph {
         external_id: ExternalId,
         level: u8,
         vector_offset: u32,
-        vector: &[f32],
+        vector: Arc<[f32]>,
     ) -> Result<()> {
         Self::check_insert_node(self.nodes.len(), node_index)?;
         let count = level.checked_add(1).ok_or(Error::InvalidLayer(level))?;
@@ -132,7 +132,7 @@ impl Graph {
                 level,
                 vector_offset,
             },
-            vector: Arc::from(vector),
+            vector,
             layers: (0..count).map(|_| Arc::default()).collect(),
         });
         self.layer_count = self.layer_count.max(count);
@@ -149,6 +149,10 @@ impl Graph {
 
     #[inline]
     pub(crate) fn vector(&self, node: NodeIndex) -> &[f32] {
+        self.shared_vector(node)
+    }
+
+    pub(crate) fn shared_vector(&self, node: NodeIndex) -> &Arc<[f32]> {
         &self.nodes[node as usize].vector
     }
 
@@ -355,8 +359,8 @@ mod tests {
     #[test]
     fn inserts_dense_nodes_and_allocates_layers() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 100, 3, 0, &[]).unwrap();
-        graph.insert_node(1, 200, 2, 100, &[]).unwrap();
+        graph.insert_node(0, 100, 3, 0, Arc::default()).unwrap();
+        graph.insert_node(1, 200, 2, 100, Arc::default()).unwrap();
         assert_eq!(graph.node_count(), 2);
         assert_eq!(graph.layer_count(), 4);
         assert_eq!(graph.node(0).unwrap().external_id, 100);
@@ -366,7 +370,9 @@ mod tests {
     fn adjacency_is_sorted_duplicate_free_and_per_layer() {
         let mut graph = Graph::new();
         for node in 0..3 {
-            graph.insert_node(node, node + 10, 1, node, &[]).unwrap();
+            graph
+                .insert_node(node, node + 10, 1, node, Arc::default())
+                .unwrap();
         }
         graph.add_edge(0, 0, 2).unwrap();
         graph.add_edge(0, 0, 1).unwrap();
@@ -379,8 +385,8 @@ mod tests {
     #[test]
     fn rejects_edges_above_either_node_level() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 10, 1, 0, &[]).unwrap();
-        graph.insert_node(1, 11, 0, 1, &[]).unwrap();
+        graph.insert_node(0, 10, 1, 0, Arc::default()).unwrap();
+        graph.insert_node(1, 11, 0, 1, Arc::default()).unwrap();
         assert!(matches!(
             graph.add_edge(1, 0, 1),
             Err(Error::InvalidLayer(1))
@@ -391,8 +397,8 @@ mod tests {
     #[test]
     fn bidirectional_edges_are_visible_from_both_nodes() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 10, 0, 0, &[]).unwrap();
-        graph.insert_node(1, 11, 0, 1, &[]).unwrap();
+        graph.insert_node(0, 10, 0, 0, Arc::default()).unwrap();
+        graph.insert_node(1, 11, 0, 1, Arc::default()).unwrap();
         graph.add_bidirectional_edge(0, 0, 1).unwrap();
         assert!(graph.has_edge(0, 0, 1));
         assert!(graph.has_edge(0, 1, 0));
@@ -402,7 +408,9 @@ mod tests {
     fn set_edges_replaces_with_sorted_unique_neighbors() {
         let mut graph = Graph::new();
         for node in 0..4 {
-            graph.insert_node(node, node + 10, 0, node, &[]).unwrap();
+            graph
+                .insert_node(node, node + 10, 0, node, Arc::default())
+                .unwrap();
         }
         graph.add_edge(0, 0, 1).unwrap();
         graph.add_edge(0, 0, 2).unwrap();
@@ -418,8 +426,8 @@ mod tests {
     #[test]
     fn bidirectional_edge_is_atomic_when_reverse_fails() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 10, 0, 0, &[]).unwrap();
-        graph.insert_node(1, 11, 0, 1, &[]).unwrap();
+        graph.insert_node(0, 10, 0, 0, Arc::default()).unwrap();
+        graph.insert_node(1, 11, 0, 1, Arc::default()).unwrap();
         graph.fail_add_edge_from = Some(1);
         assert!(matches!(
             graph.add_bidirectional_edge(0, 0, 1),
@@ -493,8 +501,8 @@ mod tests {
     #[test]
     fn pop_last_node_restores_layer_count() {
         let mut graph = Graph::new();
-        graph.insert_node(0, 10, 0, 0, &[]).unwrap();
-        graph.insert_node(1, 11, 3, 1, &[]).unwrap();
+        graph.insert_node(0, 10, 0, 0, Arc::default()).unwrap();
+        graph.insert_node(1, 11, 3, 1, Arc::default()).unwrap();
         assert_eq!(graph.layer_count(), 4);
         graph.pop_last_node(1);
         assert_eq!(graph.node_count(), 1);

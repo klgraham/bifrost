@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add incremental compaction for in-memory snapshots. Applications can
+  monitor retired nodes, rebuild a bounded number of live vectors per step
+  and publish the result after checking the source is still current.
 - Add logical removal and replacement to snapshot batches, plus query-local
   ID filters. Hidden nodes can route searches. A short filtered result
   triggers an exact scan over live IDs.
