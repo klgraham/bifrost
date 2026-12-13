@@ -25,6 +25,10 @@ rpds = "1.2.1"
 [dev-dependencies]
 stats_alloc = "0.1.10"
 
+[[example]]
+name = "buffered_writes"
+test = true
+
 [[bench]]
 name = "distance"
 harness = false
@@ -35,4 +39,8 @@ harness = false
 
 [[bench]]
 name = "filtered"
+harness = false
+
+[[bench]]
+name = "compaction"
 harness = false

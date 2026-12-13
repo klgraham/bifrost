@@ -142,6 +142,19 @@ snapshot searches also use this fallback after a removal or replacement.
 See [search costs, reclamation and measurements](docs/snapshots.md#filtered-search)
 for when the scan runs and how to detect it.
 
+### Reclaim retired nodes
+
+`after.retired_len()` counts removed and superseded nodes. Start a rebuild
+with `let mut work = after.begin_compaction()`. Each `work.step(64)?` inserts
+up to 64 live vectors. It returns `None` while work remains and `Some(snapshot)`
+when complete. Check `work.remaining()` for progress. Drop the job to cancel
+or release its source after completion.
+
+Check that `after` is still current in the same critical section that publishes
+the result. If a newer write won, discard the result and retry. See
+[compaction costs and publication](docs/snapshots.md#incremental-compaction)
+and the [buffered writes example](examples/buffered_writes.rs).
+
 ## Persistence
 
 `HnswIndex::save` writes a version-3 `.hnsw` snapshot. `load_file` and

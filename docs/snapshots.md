@@ -73,11 +73,9 @@ removed IDs and multiple versions of one ID. Even an empty live set can
 retain an entry point. Each replacement or reinsertion consumes another
 node and vector offset against the `u32` limits.
 
-For compaction, build a fresh `HnswIndex` from the application's current
-ID/vector pairs using `insert` to preserve IDs. Publish its snapshot at a
-consistent application commit. Old readers can finish on the previous graph,
-and its storage is released when the last owner drops it. The fresh builder
-can also write a v3 file with one node per ID.
+Use [incremental compaction](#incremental-compaction) to rebuild the live
+graph from a snapshot. If you also need a v3 file, build a fresh `HnswIndex`
+from your application's live ID/vector pairs and call `save` on that builder.
 
 ### Filter selectivity and recall
 
@@ -103,6 +101,116 @@ Recall divides total overlap by the total number of exact hits available
 up to ten per query. The probe checks every hit's ID, current distance and
 order, requires the same count as brute force, and checks exact equality
 on fallback. At 1% eligibility, the walk alone can cover most of the graph.
+
+## Incremental compaction
+
+`snapshot.len()` and `snapshot.retired_len()` give the live and retired
+counts in constant time. A caller can use those counts to schedule a rebuild
+on its own worker. Bifrost starts no threads. Inserts never trigger compaction.
+
+```rust
+use bifrost::{HnswSnapshot, Result};
+
+fn rebuild(base: &HnswSnapshot) -> Result<HnswSnapshot> {
+    let mut job = base.begin_compaction();
+    loop {
+        if let Some(done) = job.step(16)? {
+            return Ok(done);
+        }
+        println!("{} live vectors left", job.remaining());
+        std::thread::yield_now();
+    }
+}
+```
+
+Starting the job shares the source in O(1). Each step seeks past the last
+successful external ID in the live map, then inserts up to the budget into a
+private graph. A step skips retired versions without scanning physical nodes.
+One insertion can still visit many neighbors, so choose the budget using
+measured latency. A zero budget polls. An insertion error rolls back just that
+ID. Retry the step or drop the job to cancel. No partial result is exposed.
+
+Live vectors share their original coordinate storage. The new graph builds its
+own entry point and links, since deleting directed edges could disconnect
+live nodes. It uses the source configuration and continues the saved random
+stream. A graph with no retired nodes is immediately reusable. An entirely
+retired graph produces an empty snapshot with no entry point. After compaction,
+ordinary search has the same graph-only behavior as a fresh index. Use
+`search_filtered(query, k, |_| true)` if you need to fill short results.
+
+### Publication and buffered writes
+
+Pin the source with an `Arc<HnswSnapshot>`. Compare it with the current
+publication using `Arc::ptr_eq` under the same lock that swaps in the new Arc.
+Discard a stale result and restart on the current snapshot. Two versions
+can have equal live counts and different vectors. See the
+[publication race test](../tests/compaction.rs).
+
+The [buffered writes example](../examples/buffered_writes.rs) uses one
+foreground owner to serialize publication. Run
+`cargo run --locked --example buffered_writes`. A query masks every buffered
+ID in the base search, scores the latest buffered values exactly, then merges
+and ranks by distance and ID. A worker folds a captured prefix into a batch.
+Publication drains only that prefix, even when a later write targets the same
+ID. At four pending writes the example waits for the worker and retries the
+unaccepted write. A separate compaction worker leaves the buffer intact.
+
+Drop the job when done. Old storage stays alive as long as a reader, writer
+or other job holds it. Releasing the last owner can free an entire graph.
+Keep that drop outside the publication lock.
+
+### Compaction measurements
+
+The [probe](../benches/compaction.rs) starts with 4,096 seeded 32-dimensional
+vectors and applies 1,024 removes, inserts and replacements apiece. This
+leaves 4,096 live and 2,048 retired nodes. It uses `m=8`, `ef_construction=100`
+and `ef_search=48`. The following results are from one release run on macOS
+arm64 with Rust 1.87.0 and the instrumented system allocator.
+
+| Heap sample | Live requested bytes |
+| --- | ---: |
+| Source only | 2,462,264 |
+| Highest step boundary, including worker scratch | 3,542,868 |
+| Completed graph and pinned source, job dropped | 3,526,484 |
+| Completed graph after last reader dropped | 1,654,044 |
+
+Dropping the last reader released 1,872,440 bytes in 1.95 ms. These samples
+exclude allocator overhead and can miss temporary allocations within a step.
+Peak process RSS was 9,011,200 bytes in the memory-only run and 13,529,088
+bytes for the full probe, including the churn workload.
+
+| Operation | Samples | p50 µs | p99 µs |
+| --- | ---: | ---: | ---: |
+| Insert 128 IDs in one batch, separate run phase | 21 | 10,333.4 | 11,197.0 |
+| Top 10 during churn | 1,024 | 78.2 | 108.8 |
+| Commit during churn | 1,024 | 168.7 | 270.2 |
+| Top 10 during churn with worker | 1,024 | 83.1 | 133.0 |
+| Commit during churn with worker | 1,024 | 182.0 | 344.6 |
+| Worker step, 16 live inserts | 256 | 1,082.2 | 1,559.6 |
+
+The foreground alternates top-10 searches with commits that remove one ID,
+insert another and replace a third. Each commit includes the snapshot swap.
+The concurrent run starts one worker step per four query/commit pairs, with
+coordination and input generation outside the timers. Both runs pin the same
+base. The worker discards its stale result. Timings include allocator
+instrumentation and depend on the host.
+
+The separate [recall test](../tests/compaction.rs) compares both graphs with
+brute force on 64 queries after churn on 768 seeded 24-dimensional vectors.
+Recall@10 was 0.9719 after compaction and 0.9750 for a fresh graph built in
+reverse ID order. The test checks current distances and IDs while allowing
+approximate neighbors to differ.
+
+To reproduce, time the compiled binary so Cargo and rustc stay out of the
+peak RSS measurement. On Linux use `/usr/bin/time -v` and convert KiB to bytes.
+
+```bash
+bash scripts/cargo.sh test --locked --test compaction -- --nocapture
+probe=$(bash scripts/cargo.sh build --locked --release --bench compaction --message-format=json |
+    jq -r 'select(.executable and .target.name=="compaction") | .executable')
+/usr/bin/time -l "$probe" --memory-only
+/usr/bin/time -l "$probe"
+```
 
 ## Reproduce the insert workload
 
