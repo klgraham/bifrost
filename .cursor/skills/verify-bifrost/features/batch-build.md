@@ -13,7 +13,7 @@ and receive dense external IDs starting at zero, then search the resulting index
 
 - Construct `HnswIndex::new(Config { dim, rng_seed: Some(seed), ..Config::default() })?`.
 - Call `index.build(&vectors)?` where `vectors` is `&[&[f32]]` (README-adjacent
-  public method; ids are `0..vectors.len()` as `u32`).
+  public method, IDs are `0..vectors.len()` as `u64`).
 - Call `index.search(&query, k)?` on the same index.
 
 ## Driving it with verify-bifrost

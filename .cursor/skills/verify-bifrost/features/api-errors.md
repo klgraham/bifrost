@@ -7,7 +7,7 @@ reused external IDs via typed `bifrost::Error` values instead of panics.
 
 - `error-dim-insert` returns `Error::DimensionMismatch { expected, actual }` from `insert`.
 - `error-dim-search` returns the same error from `search` without mutating the index.
-- `error-duplicate-id` returns `Error::DuplicateExternalId(id)` on a second insert of the same `u32`.
+- `error-duplicate-id` returns `Error::DuplicateExternalId(id)` on a second insert of the same `u64`.
 - `error-config` rejects `dim == 0`, non-finite/`level_mult` outside `0.0..=1.0`, and `max_level` of `0` or `255`.
 
 ## How to get to it (user POV)

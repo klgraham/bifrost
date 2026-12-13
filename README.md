@@ -64,9 +64,9 @@ supported way to change the stored query width later. `search` uses
 `max(ef_search, k)`, so a request larger than `ef_search` can still return up
 to `k` hits. `search_with_ef` overrides the width for one query.
 
-`insert` takes a caller-chosen `u32` id. A second insert of the same id returns
-`Error::DuplicateExternalId`. A slice that does not match `Config::dim` returns
-`Error::DimensionMismatch` instead of panicking. `HnswIndex::build` fills an
+`insert` accepts any `u64` ID, including zero and `u64::MAX`. A second insert
+of the same ID returns `Error::DuplicateExternalId`. A slice of the wrong
+length returns `Error::DimensionMismatch`. `HnswIndex::build` fills an
 empty index and assigns dense IDs `0..n-1`. A second `build`, or `build` after
 an insert that already used one of those IDs, returns `DuplicateExternalId`.
 Append later with `insert`.
@@ -83,6 +83,32 @@ same failures. The flag is not stored in `.hnsw` snapshots. Call
 `Config::default()` sets `dim = 384`, `m = 16`, `ef_construction = 200`,
 `ef_search = 100`, `max_level = 16`, `level_mult = 1 - 1/m` (`0.9375` when
 `m = 16`), no `rng_seed`, and `check_vectors = false`.
+
+### Upgrading from 32-bit IDs
+
+Changing `ExternalId` from `u32` to `u64` is a Rust source break. Unsuffixed
+integer literals still work. Widen typed inputs explicitly and use `u64` or
+`bifrost::ExternalId` for search hits, filters, batch operations and the ID
+in `Error::DuplicateExternalId`.
+
+```rust
+use bifrost::{Config, ExternalId, HnswIndex};
+
+fn main() -> bifrost::Result<()> {
+    let mut index = HnswIndex::new(Config { dim: 2, ..Config::default() })?;
+    let old_id: u32 = 7;
+    let new_id = (1_u64 << 32) + 7;
+    index.insert(u64::from(old_id), &[1.0, 0.0])?;
+    index.insert(new_id, &[0.0, 1.0])?;
+    let found: ExternalId = index.search(&[0.0, 1.0], 1)?[0].id;
+    assert_eq!(found, new_id);
+    Ok(())
+}
+```
+
+Use `u32::try_from(hit.id)` if a downstream system requires a narrower ID.
+Graph accessors such as `index.node(0)` still take a dense `u32` position.
+The returned `NodeMeta::external_id` holds the full caller ID.
 
 ## In-memory snapshots and atomic batches
 
@@ -157,16 +183,17 @@ and the [buffered writes example](examples/buffered_writes.rs).
 
 ## Persistence
 
-`HnswIndex::save` writes a version-3 `.hnsw` snapshot. `load_file` and
-`LoadedHnsw::open` memory-map that file for query-only
-search. They do not rebuild a mutable `HnswIndex`. Further inserts still need a
-live builder.
+`HnswIndex::save` chooses the smallest [file layout](docs/file-format.md)
+that holds every ID. Empty indexes and IDs through `u32::MAX` produce the
+same v3 bytes as before. A larger ID selects v4 for the whole file, adding
+four bytes per node. **Upgrade readers before saving wide IDs.** Older v3
+readers reject v4 files.
 
-The file magic is `HNSW`. `bifrost::MAGIC` is `0x484E5357`. Current writes are
-version 3. A valid version 2 file is rewritten to v3 through a flushed
-temporary file and a same-directory `rename`, then returned. `save` uses that
-same temp, `sync_all`, and `rename` path, so a crash mid-write cannot replace a
-good file with a truncated one.
+`load_file` and `LoadedHnsw::open` memory-map v3 and v4 for query-only
+search. Further inserts still need a live builder. A valid v2 file is
+rewritten to v3 on open. Both migration and `save` use a same-directory
+temporary file, `sync_all`, and `rename`. Check `loaded.header().version`
+for the actual version. `bifrost::VERSION` is the newest supported version.
 
 ```rust
 use bifrost::{load_file, Config, HnswIndex};
@@ -213,15 +240,16 @@ Bifrost implements that algorithm. It does not rename it.
 ## Limits
 
 Removal, replacement and filtering are available through in-memory snapshots.
-The mutable builder and mapped files keep their existing APIs. Concurrent
-mutation and quantization are unsupported.
+Each graph can hold at most `u32::MAX` physical nodes and `u32::MAX` vector
+coordinates in total. Concurrent mutation and quantization are unsupported.
 
 ## Verify
 
 For local and Codex cloud setup, including both benchmark crates, see
 [Bifrost development environment](docs/development-environment.md).
 The [verification skill](.cursor/skills/verify-bifrost/SKILL.md) uses a separate
-Rust tool to check the v3 fixture and record public API test results.
+Rust tool to check the v3 fixture and record public API test results,
+including v2 migration and v4 interoperability.
 
 ```bash
 cargo fmt --check

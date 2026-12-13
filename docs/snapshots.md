@@ -15,8 +15,8 @@ branches, so the application also decides how to serialize competing commits.
 
 - Capture and clone copy fixed-size state and share two roots. The node table
   is a persistent vector indexed by dense node number. A persistent red-black
-  tree maps external IDs to those numbers. Updates copy shared paths to the
-  affected entries. There is no chain of earlier snapshots to walk.
+  tree maps `u64` external IDs to those `u32` numbers. Updates copy shared
+  paths to the affected entries. There is no chain of earlier snapshots to walk.
 - Each node stores a shared vector and a handle per occupied layer. Adding a
   new top layer needs no slots on older nodes. Editing a shared node copies
   its metadata and handles. Only a written list copies its neighbor IDs.
@@ -26,8 +26,8 @@ branches, so the application also decides how to serialize competing commits.
   switches to a hash set so scratch space grows with the nodes visited.
 - A failed batch discards its private writer and returns the first insertion
   error on subsequent calls. Mutable single inserts retain their own rollback
-  log. The v3 writer streams vectors in node order, so the on-disk offsets and
-  mapped search interface stay the same.
+  log. Both [file layouts](file-format.md) store vectors in node order
+  with `u32` offsets measured in coordinates.
 
 ## Filtered search
 
@@ -74,7 +74,7 @@ retain an entry point. Each replacement or reinsertion consumes another
 node and vector offset against the `u32` limits.
 
 Use [incremental compaction](#incremental-compaction) to rebuild the live
-graph from a snapshot. If you also need a v3 file, build a fresh `HnswIndex`
+graph from a snapshot. If you also need a file, build a fresh `HnswIndex`
 from your application's live ID/vector pairs and call `save` on that builder.
 
 ### Filter selectivity and recall

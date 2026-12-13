@@ -124,7 +124,8 @@ fn main() -> Result<()> {
     })?;
     index.insert(20, &east)?;
     index.insert(30, &north)?;
-    index.insert(40, &west)?;
+    let other_id = (1_u64 << 32) + 20; // Shares the low 32 bits with ID 20.
+    index.insert(other_id, &west)?;
     let mut view = View {
         base: Arc::new(index.snapshot()),
         pending: Vec::new(),
@@ -139,7 +140,7 @@ fn main() -> Result<()> {
     let hits = view.search(&east, 3)?;
     assert_eq!(
         hits.iter().map(|h| (h.id, h.distance)).collect::<Vec<_>>(),
-        [(10, 0.), (20, 2.), (40, 2.)]
+        [(10, 0.), (20, 2.), (other_id, 2.)]
     );
 
     // At the limit apply backpressure. Wait for the worker, then retry
