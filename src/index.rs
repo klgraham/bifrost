@@ -4,6 +4,9 @@ use chacha20::ChaCha12Rng;
 use rand::{RngExt, SeedableRng};
 use rpds::RedBlackTreeMapSync;
 
+mod compaction;
+pub use compaction::HnswCompaction;
+
 use crate::{
     Config, Error, ExternalId, Graph, NodeIndex, NodeMeta, Result,
     layer::{
@@ -201,19 +204,22 @@ impl HnswIndex {
     /// has no entry point ([`HnswIndex::entry_point`] is `None`).
     pub fn new(config: Config) -> Result<Self> {
         let config = config.validate()?;
+        let rng = config
+            .rng_seed
+            .map_or_else(rand::make_rng, ChaCha12Rng::seed_from_u64);
+        Ok(Self::empty(config, LevelRng(rng)))
+    }
+
+    fn empty(config: Config, rng: LevelRng) -> Self {
         let state = HnswSnapshot {
             config,
             graph: Graph::new(),
             external_to_internal: RedBlackTreeMapSync::new_sync(),
             entry_point: None,
             entry_level: 0,
-            rng: LevelRng(
-                config
-                    .rng_seed
-                    .map_or_else(rand::make_rng, ChaCha12Rng::seed_from_u64),
-            ),
+            rng,
         };
-        Ok(Self::from_snapshot(state, VisitedList::new()))
+        Self::from_snapshot(state, VisitedList::new())
     }
 
     fn from_snapshot(state: HnswSnapshot, visited: VisitedList) -> Self {
@@ -299,6 +305,10 @@ impl HnswIndex {
     /// unused so [`Graph::node_count`] and the on-disk header stay exact.
     pub fn insert(&mut self, id: ExternalId, vector: &[f32]) -> Result<()> {
         self.state.check_vector(vector)?;
+        self.insert_atomic(id, vector)
+    }
+
+    fn insert_atomic(&mut self, id: ExternalId, vector: impl Into<Arc<[f32]>>) -> Result<()> {
         let mut rollback = InsertRollback::capture(self);
         if let Err(error) =
             self.insert_validated(id, vector, WriteMode::Insert, Some(&mut rollback))
@@ -310,11 +320,11 @@ impl HnswIndex {
     }
 
     // A batch discards the entire unpublished branch on error. Only the
-    // mutable single-insert API needs an undo log for existing links.
+    // mutable writer and a retryable compaction need an undo log.
     fn insert_validated(
         &mut self,
         id: ExternalId,
-        vector: &[f32],
+        vector: impl Into<Arc<[f32]>>,
         mode: WriteMode,
         mut rollback: Option<&mut InsertRollback>,
     ) -> Result<()> {
@@ -335,9 +345,17 @@ impl HnswIndex {
             self.state.config.max_level,
             self.state.config.level_mult,
         );
-        self.state
-            .graph
-            .insert_node(node_index, id, level, vector_end - dim, vector)?;
+        // Ordinary inserts allocate the coordinates once. Compaction passes
+        // an existing Arc, independent of the old node and its links.
+        let vector = vector.into();
+        self.state.graph.insert_node(
+            node_index,
+            id,
+            level,
+            vector_end - dim,
+            Arc::clone(&vector),
+        )?;
+        let vector = vector.as_ref();
 
         #[cfg(test)]
         if self.fail_insert_after_append {
@@ -649,7 +667,7 @@ impl HnswSnapshot {
     /// The search width is `max(ef, k)`. The captured [`Config::ef_search`] is unchanged.
     pub fn search_with_ef(&self, query: &[f32], k: usize, ef: u16) -> Result<Vec<SearchHit>> {
         self.check_vector(query)?;
-        if self.len() != self.graph.node_count() as usize {
+        if self.retired_len() != 0 {
             return Ok(self.filtered(query, k, ef, |_| true)?.hits);
         }
         let candidates = search_knn(
@@ -721,7 +739,7 @@ impl HnswSnapshot {
         allow: impl Fn(ExternalId) -> bool,
     ) -> Result<FilteredSearch> {
         let k = k.min(self.len());
-        let all_live = self.len() == self.graph.node_count() as usize;
+        let all_live = self.retired_len() == 0;
         let candidates = search_knn(
             &self.graph,
             query,

@@ -23,6 +23,8 @@
 //! to publish. Readers keep their original graph, including reverse links.
 //! A failed or dropped batch publishes nothing. [`HnswSnapshot::search_filtered`]
 //! applies a query-local predicate and can scan live vectors to fill short results.
+//! [`HnswSnapshot::begin_compaction`] rebuilds the live graph in caller-sized
+//! steps. Check the source is still current before publishing the result.
 //!
 //! # Distance contract
 //!
@@ -88,5 +90,5 @@ pub mod vector;
 pub use config::Config;
 pub use error::{Error, Result};
 pub use graph::{ExternalId, Graph, NodeIndex, NodeMeta};
-pub use index::{FilteredSearch, HnswBatch, HnswIndex, HnswSnapshot, SearchHit};
+pub use index::{FilteredSearch, HnswBatch, HnswCompaction, HnswIndex, HnswSnapshot, SearchHit};
 pub use serialize::{EdgeView, Header, LoadedHnsw, MAGIC, VERSION, VectorView, load_file};

@@ -431,7 +431,7 @@ mod tests {
                     index as u32 + 10,
                     0,
                     (index * D) as u32,
-                    vector,
+                    vector.as_slice().into(),
                 )
                 .unwrap();
         }
