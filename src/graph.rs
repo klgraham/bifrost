@@ -7,8 +7,8 @@ use crate::{Error, Result};
 /// Caller-facing identifier stored with each vector.
 ///
 /// Chosen by [`crate::HnswIndex::insert`]. [`crate::HnswIndex::build`] assigns
-/// dense values `0..n-1`. IDs stay unique for the life of the index; there is
-/// no delete API that would free one.
+/// dense values `0..n-1`. Each [`crate::HnswSnapshot`] has at most one live
+/// vector per ID, even when a replacement leaves older nodes in the graph.
 pub type ExternalId = u32;
 
 /// Dense internal node index, assigned in insertion order (`0..n-1`).

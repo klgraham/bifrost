@@ -14,8 +14,9 @@ CLI, or listening port. The user-facing surface is the public Rust API:
 `Config`, `HnswIndex::{new, insert, search, build, save, len}`, `SearchHit`,
 `load_file` / `LoadedHnsw`, and `bifrost::vector::{dot, cosine_distance,
 cosine_similarity}`. Documented verification in `README.md` is
-`cargo test --all-features`. Deletion, updates, concurrent mutation, filtering,
-and quantization are **not** supported — do not invent those features.
+`cargo test --all-features`. The four drives below cover the builder and
+mapped files. For snapshot removal, replacement and filtering, run
+`cargo test --locked --test filtered` separately.
 Competitor benches under `benchmarks/competitors` and the OpenAI FiQA fixture
 are out of scope (network, paid, extra native deps).
 

@@ -4,7 +4,7 @@ The environment uses Rust 1.87.0 from `rust-toolchain.toml`. The library, verifi
 and competitor benchmark each have a checked-in Cargo lockfile. The library's
 minimum supported Rust version remains 1.87.
 The competitor crate includes USearch's native C/C++ backend. On Linux,
-`scripts/cargo.sh` selects GCC for compilation and linking, matching CI.
+`scripts/cargo.sh` selects GCC for compilation and linking.
 On ARM64 Linux with GCC 12, the wrapper disables NumKong's optional NEON
 dot-product kernel because GCC cannot compile its dispatch code. On macOS
 the wrapper uses the active Xcode SDK unless you set `SDKROOT`.

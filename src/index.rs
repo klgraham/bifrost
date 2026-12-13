@@ -25,6 +25,23 @@ pub struct SearchHit {
     pub distance: f32,
 }
 
+impl SearchHit {
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+/// Result of [`HnswSnapshot::search_filtered_with_stats`].
+#[derive(Debug, PartialEq)]
+pub struct FilteredSearch {
+    /// Eligible live hits ordered by distance, then external ID.
+    pub hits: Vec<SearchHit>,
+    /// The graph returned too few hits and an exact scan ran.
+    pub used_fallback: bool,
+}
+
 /// Mutable HNSW index supporting incremental insertion and nearest-neighbor search.
 ///
 /// Call [`HnswIndex::snapshot`] to hold a searchable version while
@@ -137,11 +154,17 @@ impl Clone for LevelRng {
 
 /// Private work in progress from [`HnswSnapshot::begin_batch`].
 ///
-/// Drop to abort. The first insertion error discards all pending changes,
-/// including previously successful inserts.
+/// Operations see earlier changes in the same batch. Drop to abort. The first
+/// error discards all pending changes and is returned by every later operation.
 #[derive(Debug)]
 pub struct HnswBatch {
     pending: Result<HnswIndex>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WriteMode {
+    Insert,
+    Upsert,
 }
 
 /// Builds owned hits from layer-0 search candidates.
@@ -164,11 +187,7 @@ pub(crate) fn hits_from_candidates<G: SearchGraph>(
             }
         })
         .collect::<Vec<_>>();
-    hits.sort_by(|left, right| {
-        left.distance
-            .total_cmp(&right.distance)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    hits.sort_by(SearchHit::compare);
     hits
 }
 
@@ -281,7 +300,9 @@ impl HnswIndex {
     pub fn insert(&mut self, id: ExternalId, vector: &[f32]) -> Result<()> {
         self.state.check_vector(vector)?;
         let mut rollback = InsertRollback::capture(self);
-        if let Err(error) = self.insert_validated(id, vector, Some(&mut rollback)) {
+        if let Err(error) =
+            self.insert_validated(id, vector, WriteMode::Insert, Some(&mut rollback))
+        {
             rollback.restore(self);
             return Err(error);
         }
@@ -294,14 +315,15 @@ impl HnswIndex {
         &mut self,
         id: ExternalId,
         vector: &[f32],
+        mode: WriteMode,
         mut rollback: Option<&mut InsertRollback>,
     ) -> Result<()> {
-        if self.state.external_to_internal.contains_key(&id) {
+        if mode == WriteMode::Insert && self.state.external_to_internal.contains_key(&id) {
             return Err(Error::DuplicateExternalId(id));
         }
 
         let node_index = self.state.graph.node_count();
-        if Graph::node_len_at_u32_cap(self.len()) {
+        if Graph::node_len_at_u32_cap(node_index as usize) {
             return Err(Error::CapacityExceeded("node count"));
         }
         let dim = u32::from(self.state.config.dim);
@@ -613,10 +635,10 @@ impl HnswSnapshot {
 
     /// Searches for at most `k` nearest neighbors to a normalized query vector.
     ///
-    /// Layer 0 uses a candidate width of `max(ef_search, k)`, matching HNSW /
-    /// hnswlib, so asking for more hits than [`Config::ef_search`] still
-    /// returns up to `k` results when the graph contains them. Call
-    /// [`HnswSnapshot::search_with_ef`] to override the stored width for one query.
+    /// Layer 0 uses a candidate width of `max(ef_search, k)`. Call
+    /// [`Self::search_with_ef`] to override the stored width for one query.
+    /// Snapshots containing removed or superseded nodes use the live filter
+    /// and possible linear fallback described in [`Self::search_filtered`].
     /// Query validation uses the captured [`Config::check_vectors`] setting.
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<SearchHit>> {
         self.search_with_ef(query, k, self.config.ef_search)
@@ -627,6 +649,9 @@ impl HnswSnapshot {
     /// The search width is `max(ef, k)`. The captured [`Config::ef_search`] is unchanged.
     pub fn search_with_ef(&self, query: &[f32], k: usize, ef: u16) -> Result<Vec<SearchHit>> {
         self.check_vector(query)?;
+        if self.len() != self.graph.node_count() as usize {
+            return Ok(self.filtered(query, k, ef, |_| true)?.hits);
+        }
         let candidates = search_knn(
             &self.graph,
             query,
@@ -634,26 +659,135 @@ impl HnswSnapshot {
             ef,
             self.entry_point,
             self.entry_level,
+            |_| true,
         )?;
         Ok(hits_from_candidates(&self.graph, candidates))
     }
 
-    /// Number of inserted vectors.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.graph.node_count() as usize
+    /// Returns `min(k, eligible live IDs)` hits ordered by distance, then
+    /// external ID. The graph breaks ties at the cutoff by node index, so
+    /// ID ordering applies among the returned hits. The query-local predicate
+    /// must give a stable answer for each ID and can be called twice.
+    ///
+    /// Hidden nodes can route the search but never occupy result slots.
+    /// Ranking is approximate. A selective predicate can make the walk visit
+    /// every reachable node. If it finds fewer than `min(k, self.len())`
+    /// hits, an exact pass checks every live ID and scores each eligible
+    /// vector. Use [`Self::search_filtered_with_stats`] to detect this pass.
+    ///
+    /// ```
+    /// # use bifrost::{Config, HnswIndex};
+    /// let mut index = HnswIndex::new(Config { dim: 2, ..Config::default() })?;
+    /// index.insert(7, &[1.0, 0.0])?;
+    /// index.insert(8, &[0.0, 1.0])?;
+    /// let before = index.snapshot();
+    /// let mut batch = before.begin_batch();
+    /// batch.remove(7)?;
+    /// batch.upsert(8, &[-1.0, 0.0])?;
+    /// batch.insert(9, &[1.0, 0.0])?;
+    /// let after = batch.finish()?;
+    /// let query = [1.0, 0.0];
+    /// let hits = after.search_filtered(&query, 1, |id| id != 9)?;
+    /// assert_eq!((hits[0].id, hits[0].distance), (8, 2.0));
+    /// assert_eq!(after.search(&query, 1)?[0].id, 9);
+    /// assert_eq!(before.search(&query, 1)?[0].id, 7);
+    /// # Ok::<(), bifrost::Error>(())
+    /// ```
+    pub fn search_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        allow: impl Fn(ExternalId) -> bool,
+    ) -> Result<Vec<SearchHit>> {
+        Ok(self.search_filtered_with_stats(query, k, allow)?.hits)
     }
 
-    /// `true` when no vectors have been inserted.
+    /// Like [`Self::search_filtered`], also reporting whether the scan ran.
+    pub fn search_filtered_with_stats(
+        &self,
+        query: &[f32],
+        k: usize,
+        allow: impl Fn(ExternalId) -> bool,
+    ) -> Result<FilteredSearch> {
+        self.check_vector(query)?;
+        self.filtered(query, k, self.config.ef_search, allow)
+    }
+
+    fn filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: u16,
+        allow: impl Fn(ExternalId) -> bool,
+    ) -> Result<FilteredSearch> {
+        let k = k.min(self.len());
+        let all_live = self.len() == self.graph.node_count() as usize;
+        let candidates = search_knn(
+            &self.graph,
+            query,
+            k,
+            ef,
+            self.entry_point,
+            self.entry_level,
+            |node| {
+                let id = self.graph.node(node).expect("valid graph node").external_id;
+                (all_live || self.external_to_internal.get(&id) == Some(&node)) && allow(id)
+            },
+        )?;
+        let used_fallback = candidates.len() < k;
+        let hits = if used_fallback {
+            self.exact_filtered(query, k, allow)
+        } else {
+            hits_from_candidates(&self.graph, candidates)
+        };
+        Ok(FilteredSearch {
+            hits,
+            used_fallback,
+        })
+    }
+
+    fn exact_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        allow: impl Fn(ExternalId) -> bool,
+    ) -> Vec<SearchHit> {
+        // The map visits only the latest version of each live ID. Recompute
+        // the full top k so an unreachable nearer hit can displace a graph hit.
+        let mut hits = Vec::new();
+        for (&id, &node) in self.external_to_internal.iter() {
+            if allow(id) {
+                hits.push(SearchHit {
+                    id,
+                    distance: cosine_distance_unchecked(self.graph.vector(node), query),
+                });
+                // Keep the scan linear in the number of hits with O(k) space.
+                if hits.len() == k.saturating_mul(2) {
+                    hits.select_nth_unstable_by(k, SearchHit::compare);
+                    hits.truncate(k);
+                }
+            }
+        }
+        hits.sort_unstable_by(SearchHit::compare);
+        hits.truncate(k);
+        hits
+    }
+
+    /// Number of live IDs. [`Graph::node_count`] also counts removed and
+    /// superseded nodes, which remain available for routing.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.external_to_internal.size()
+    }
+
+    /// `true` when no IDs are live, even if the graph still has nodes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Internal index of the graph entry point, if the index is non-empty.
-    ///
-    /// `None` on an empty index. The first insert becomes the entry; a later
-    /// insert replaces it only when assigned a strictly higher level.
+    /// Physical entry point, which can still route searches after removal.
+    /// `None` only if the graph has never had a node.
     #[must_use]
     pub fn entry_point(&self) -> Option<NodeIndex> {
         self.entry_point
@@ -661,13 +795,14 @@ impl HnswSnapshot {
 
     /// Assigned level of [`Self::entry_point`].
     ///
-    /// `0` when the index is empty (`entry_point` is `None`).
+    /// `0` when the physical graph is empty.
     #[must_use]
     pub fn entry_level(&self) -> u8 {
         self.entry_level
     }
 
-    /// Read-only view of this version of the graph.
+    /// Physical graph, including removed and superseded nodes. Multiple
+    /// nodes can have the same external ID after a replacement.
     #[must_use]
     pub fn graph(&self) -> &Graph {
         &self.graph
@@ -721,17 +856,38 @@ impl HnswSnapshot {
 }
 
 impl HnswBatch {
-    /// Stages a caller-chosen ID. Batch inserts always check dimensions,
-    /// finiteness and unit norm, even if [`Config::check_vectors`] is off.
-    /// Any error aborts the whole batch. Later calls return that first
-    /// error without attempting another insert. Retry from the base snapshot.
+    /// Stages an insert. A live ID returns [`Error::DuplicateExternalId`].
+    /// After [`Self::remove`] the ID is free for insertion again.
+    ///
+    /// Both insert and [`Self::upsert`] check dimensions, finiteness and unit
+    /// norm even if [`Config::check_vectors`] is off. Any error aborts the batch.
     pub fn insert(&mut self, id: ExternalId, vector: &[f32]) -> Result<()> {
+        self.write(id, vector, WriteMode::Insert)
+    }
+
+    /// Inserts a missing ID or replaces its live vector. Each successful call
+    /// appends a node. Only the last write to this ID is visible unless removed.
+    /// Previous nodes remain available for navigation.
+    pub fn upsert(&mut self, id: ExternalId, vector: &[f32]) -> Result<()> {
+        self.write(id, vector, WriteMode::Upsert)
+    }
+
+    /// Hides a live ID without unlinking its node. Returns `Ok(false)` for a
+    /// missing or already removed ID. A failed batch repeats its first error.
+    pub fn remove(&mut self, id: ExternalId) -> Result<bool> {
+        match &mut self.pending {
+            Ok(index) => Ok(index.state.external_to_internal.remove_mut(&id)),
+            Err(error) => Err(repeat_insert_error(error)),
+        }
+    }
+
+    fn write(&mut self, id: ExternalId, vector: &[f32], mode: WriteMode) -> Result<()> {
         if let Ok(index) = &mut self.pending {
             let result = index
                 .state
                 .check_dimension(vector)
                 .and_then(|()| crate::vector::check_normalized_vector(vector))
-                .and_then(|()| index.insert_validated(id, vector, None));
+                .and_then(|()| index.insert_validated(id, vector, mode, None));
             if let Err(error) = result {
                 // Discard the entire branch before reporting the failure.
                 self.pending = Err(error);
@@ -1563,6 +1719,26 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_graph_result_is_replaced_by_the_exact_top_k() -> Result<()> {
+        let mut index = HnswIndex::new(Config {
+            level_mult: 1.0,
+            ..config(2)
+        })?;
+        for (id, angle) in [(9, 180.0), (6, 40.0), (8, 10.0), (3, 30.0), (1, 0.0)] {
+            index.insert(id, &unit_at(angle))?;
+        }
+        // Only the worst match is reachable from the entry.
+        index.state.graph.set_edges(0, 0, [])?;
+        let query = unit_at(0.0);
+        let snapshot = index.snapshot();
+        assert_eq!(snapshot.search(&query, 2)?[0].id, 9);
+        let result = snapshot.search_filtered_with_stats(&query, 2, |_| true)?;
+        assert!(result.used_fallback);
+        assert_eq!(result.hits.iter().map(|h| h.id).collect::<Vec<_>>(), [1, 8]);
+        Ok(())
+    }
+
+    #[test]
     fn failure_after_reverse_prune_aborts_the_entire_branch() {
         let mut index = heuristic_index();
         for (id, angle) in [0.0, 80.0, -80.0, 30.0].into_iter().enumerate() {
@@ -1570,19 +1746,26 @@ mod tests {
         }
         let base = index.snapshot();
         let before = snapshot(&index);
-        let mut batch = base.begin_batch();
-        batch.insert(4, &unit_at(-30.0)).unwrap();
-        let pending = batch.pending.as_mut().unwrap();
-        assert_eq!(pending.degree(0, 0), pending.config().max_degree(0));
-        pending.fail_after_prune = true;
-        let Err(Error::InvalidNode(node)) = batch.insert(9, &unit_at(10.0)) else {
-            panic!("expected failure after pruning the reverse list");
-        };
-        assert!(matches!(batch.finish(), Err(Error::InvalidNode(found)) if found == node));
-        assert_eq!(
-            snapshot(&HnswIndex::from_snapshot(base.clone(), VisitedList::new())),
-            before
-        );
+        for replace in [false, true] {
+            let mut batch = base.begin_batch();
+            batch.insert(4, &unit_at(-30.0)).unwrap();
+            let pending = batch.pending.as_mut().unwrap();
+            assert_eq!(pending.degree(0, 0), pending.config().max_degree(0));
+            pending.fail_after_prune = true;
+            let result = if replace {
+                batch.upsert(0, &unit_at(10.0))
+            } else {
+                batch.insert(9, &unit_at(10.0))
+            };
+            let Err(Error::InvalidNode(node)) = result else {
+                panic!("expected failure after pruning the reverse list");
+            };
+            assert!(matches!(batch.finish(), Err(Error::InvalidNode(found)) if found == node));
+            assert_eq!(
+                snapshot(&HnswIndex::from_snapshot(base.clone(), VisitedList::new())),
+                before
+            );
+        }
 
         let mut retry = base.begin_batch();
         for (id, angle) in [(4, -30.0), (9, 10.0)] {

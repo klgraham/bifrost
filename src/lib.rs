@@ -17,10 +17,12 @@
 //! # In-memory snapshots
 //!
 //! [`HnswIndex::snapshot`] captures a searchable [`HnswSnapshot`] in O(1).
-//! Use [`HnswSnapshot::begin_batch`] to prepare inserts with caller-chosen IDs.
+//! Use [`HnswSnapshot::begin_batch`] to insert, [replace](HnswBatch::upsert)
+//! or [remove](HnswBatch::remove) vectors by external ID.
 //! [`HnswBatch::finish`] returns an independent candidate for the application
 //! to publish. Readers keep their original graph, including reverse links.
-//! A failed or dropped batch publishes nothing.
+//! A failed or dropped batch publishes nothing. [`HnswSnapshot::search_filtered`]
+//! applies a query-local predicate and can scan live vectors to fill short results.
 //!
 //! # Distance contract
 //!
@@ -30,7 +32,7 @@
 //! [`Error::DimensionMismatch`] when the arguments have different lengths.
 //! Insert and search `debug_assert` finite, near-unit vectors;
 //! [`Config::check_vectors`] returns [`Error::InvalidVector`] for the same
-//! failures. [`HnswBatch::insert`] always checks the input.
+//! failures. [`HnswBatch::insert`] and [`HnswBatch::upsert`] always check the input.
 //!
 //! # Persistence
 //!
@@ -41,8 +43,9 @@
 //!
 //! # Limits
 //!
-//! There is no delete, update, filter, quantization, or concurrent-mutation
-//! API. [`HnswIndex::build`] assigns IDs `0..n-1` and is a convenience for an
+//! Logical removal, replacement and filtering are scoped to in-memory
+//! snapshots. The v3 file format stores a single node per external ID.
+//! [`HnswIndex::build`] assigns IDs `0..n-1` and is a convenience for an
 //! empty index; a second `build` or any colliding ID returns
 //! [`Error::DuplicateExternalId`].
 //!
@@ -85,5 +88,5 @@ pub mod vector;
 pub use config::Config;
 pub use error::{Error, Result};
 pub use graph::{ExternalId, Graph, NodeIndex, NodeMeta};
-pub use index::{HnswBatch, HnswIndex, HnswSnapshot, SearchHit};
+pub use index::{FilteredSearch, HnswBatch, HnswIndex, HnswSnapshot, SearchHit};
 pub use serialize::{EdgeView, Header, LoadedHnsw, MAGIC, VERSION, VectorView, load_file};

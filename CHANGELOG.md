@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add logical removal and replacement to snapshot batches, plus query-local
+  ID filters. Hidden nodes can route searches. A short filtered result
+  triggers an exact scan over live IDs.
 - Add owned `HnswSnapshot` readers and all-or-nothing `HnswBatch` inserts
   with shared graph storage. Batch inserts always validate vectors. A failed
   batch returns the first insertion error on later calls. The v3 file format

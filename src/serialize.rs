@@ -220,7 +220,15 @@ impl LoadedHnsw {
             scratch: RefCell::new(vec![0.0; usize::from(self.header.dim)]),
         };
         let entry_point = (self.header.node_count > 0).then_some(self.header.entry_point);
-        let candidates = search_knn(&graph, query, k, ef, entry_point, self.header.entry_level)?;
+        let candidates = search_knn(
+            &graph,
+            query,
+            k,
+            ef,
+            entry_point,
+            self.header.entry_level,
+            |_| true,
+        )?;
         Ok(hits_from_candidates(&graph, candidates))
     }
 
@@ -859,8 +867,7 @@ fn read_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().expect("four-byte integer"))
 }
 
-// Miri does not emulate OS-backed memory mapping; the safe core tests still
-// run under Miri while persistence is covered on both CI operating systems.
+// Run persistence tests natively because Miri lacks OS-backed memory mapping.
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
