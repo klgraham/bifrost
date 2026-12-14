@@ -14,7 +14,7 @@ helper=.cursor/skills/verify-bifrost/scripts/verify-bifrost.sh
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 ```
 
-- Run `"$helper" doctor` and require crate `bifrost-index@0.2.2`
+- Run `"$helper" doctor` and require crate `bifrost-index@0.3.0`
   plus the v3 fixture SHA-256
   `70feb12b392eb223c79db095aabb0500b64ba7f1ddf1a2f6030d29aa499466ca`.
 - Run `"$helper" launch --run-id "$RUN_ID"` so tests are compiled

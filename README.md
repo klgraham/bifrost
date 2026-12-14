@@ -64,6 +64,27 @@ supported way to change the stored query width later. `search` uses
 `max(ef_search, k)`, so a request larger than `ef_search` can still return up
 to `k` hits. `search_with_ef` overrides the width for one query.
 
+For repeated queries on an `HnswIndex`, `HnswSnapshot` or `LoadedHnsw`, keep
+one pair of buffers per worker. Both methods replace the hits on success
+and leave them empty on error. You can reuse the buffers across indexes and
+dimensions. They retain capacity until dropped.
+
+```rust
+let mut scratch = bifrost::SearchScratch::default();
+let mut hits = Vec::new();
+for query in queries {
+    index.search_into(query, 10, &mut scratch, &mut hits)?;
+    consume(&hits);
+}
+// Override ef for one query.
+index.search_with_ef_into(other_query, 10, 64, &mut scratch, &mut hits)?;
+```
+
+Run `cargo bench --locked --bench search_scratch` to compare allocations,
+reallocations, bytes and mean latency per query. It warms each API with 128
+queries on 4,096 vectors, then repeats the sequence 16 times and checks for
+zero steady-state allocations with the reusable buffers.
+
 `insert` accepts any `u64` ID, including zero and `u64::MAX`. A second insert
 of the same ID returns `Error::DuplicateExternalId`. A slice of the wrong
 length returns `Error::DimensionMismatch`. `HnswIndex::build` fills an

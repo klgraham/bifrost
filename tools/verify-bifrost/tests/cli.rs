@@ -119,7 +119,7 @@ fn doctor_checks_the_manifest_toolchain_and_interoperability_test() {
     let c = Checkout::new();
     for (from, to, error) in [
         ("bifrost-index", "other", "[package] name"),
-        ("0.2.2", "0.2.1", "[package] version"),
+        ("0.3.0", "0.2.1", "[package] version"),
         ("1.87", "1.80", "rust-version"),
         ("[lib]", "publish = false\n[lib]", "publishable"),
         ("name = \"bifrost\"", "name = \"other\"", "[lib] name"),
