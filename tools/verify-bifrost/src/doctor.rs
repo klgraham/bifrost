@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use semver::Version;
 use sha2::{Digest, Sha256};
 
-pub const CRATE: &str = "bifrost-index@0.2.2";
+pub const CRATE: &str = "bifrost-index@0.3.0";
 const MSRV: &str = "1.87";
 const SHA256: &str = "70feb12b392eb223c79db095aabb0500b64ba7f1ddf1a2f6030d29aa499466ca";
 

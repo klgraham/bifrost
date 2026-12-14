@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bifrost::{Config, Error, HnswIndex, LoadedHnsw, SearchHit};
+use bifrost::{Config, Error, HnswIndex, LoadedHnsw, SearchHit, SearchScratch};
 
 fn temporary_file(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -140,4 +140,101 @@ fn loaded_search_debug_asserts_unnormalized_query() {
     index.save(&path).unwrap();
     let loaded = LoadedHnsw::open(&path).unwrap();
     let _ = loaded.search(&[2.0, 0.0], 1);
+}
+
+#[test]
+fn reusable_queries_replace_hits_across_readers_and_errors() -> bifrost::Result<()> {
+    let mut scratch = SearchScratch::default();
+    let mut hits = Vec::with_capacity(16);
+    let allocation = hits.as_ptr();
+    for (dim, count) in [(8, 10), (2, 3), (4, 0), (12, 12)] {
+        let mut index = HnswIndex::new(Config {
+            dim,
+            ef_search: 2,
+            rng_seed: Some(63),
+            ..Config::default()
+        })?;
+        index.set_check_vectors(true);
+        let mut query = vec![0.; dim as usize];
+        query[0] = 1.;
+        for id in (0..count).rev() {
+            index.insert(id, &query)?;
+        }
+        let path = temporary_file("reuse");
+        index.save(&path)?;
+        let mut mapped = LoadedHnsw::open(&path)?;
+        mapped.set_check_vectors(true);
+        let snapshot = index.snapshot();
+        macro_rules! check {
+            ($reader:ident) => {{
+                for (k, ef) in [(16, 1), (1, 8), (0, 0), (4, 2), (3, 0)] {
+                    $reader.search_with_ef_into(&query, k, ef, &mut scratch, &mut hits)?;
+                    assert_eq!(hits, index.search_with_ef(&query, k, ef)?);
+                }
+                for bad in [&query[..1], &vec![0.; query.len()][..]] {
+                    let expected = $reader.search(bad, 0).unwrap_err();
+                    let err = $reader
+                        .search_into(bad, 0, &mut scratch, &mut hits)
+                        .unwrap_err();
+                    assert_eq!(format!("{err:?}"), format!("{expected:?}"));
+                    assert!(hits.is_empty());
+                    $reader.search_into(&query, 16, &mut scratch, &mut hits)?;
+                    assert_eq!(
+                        hits,
+                        (0..count)
+                            .map(|id| SearchHit { id, distance: 0. })
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(hits.as_ptr(), allocation);
+                }
+            }};
+        }
+        check!(index);
+        check!(mapped);
+        check!(snapshot);
+        drop(mapped);
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_workers_share_readers() -> bifrost::Result<()> {
+    let index = four_node_index(4);
+    let path = temporary_file("workers");
+    index.save(&path)?;
+    let mapped = LoadedHnsw::open(&path)?;
+    let mut batch = index.snapshot().begin_batch();
+    batch.remove(3)?;
+    let snapshot = batch.finish()?;
+    let barrier = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for (id, query) in [(0, [1., 0.]), (1, [0., 1.]), (2, [-1., 0.])] {
+            let (index, mapped, snapshot, barrier) = (&index, &mapped, &snapshot, &barrier);
+            scope.spawn(move || {
+                let mut scratch = SearchScratch::default();
+                let mut hits = Vec::new();
+                barrier.wait();
+                for _ in 0..64 {
+                    index
+                        .search_into(&query, 4, &mut scratch, &mut hits)
+                        .unwrap();
+                    assert_eq!(hits[0], SearchHit { id, distance: 0. });
+                    mapped
+                        .search_into(&query, 1, &mut scratch, &mut hits)
+                        .unwrap();
+                    assert_eq!(hits, [SearchHit { id, distance: 0. }]);
+                    snapshot
+                        .search_into(&query, 4, &mut scratch, &mut hits)
+                        .unwrap();
+                    assert_eq!(hits.len(), 3);
+                    assert_eq!(hits[0].id, id);
+                    assert!(hits.iter().all(|hit| hit.id != 3));
+                }
+            });
+        }
+    });
+    drop(mapped);
+    fs::remove_file(path)?;
+    Ok(())
 }

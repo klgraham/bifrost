@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-index"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 description = "Bifrost is a compact, mmap-friendly HNSW vector index"
 license = "MIT"
@@ -43,4 +43,8 @@ harness = false
 
 [[bench]]
 name = "compaction"
+harness = false
+
+[[bench]]
+name = "search_scratch"
 harness = false

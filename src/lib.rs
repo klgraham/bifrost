@@ -95,4 +95,5 @@ pub use config::Config;
 pub use error::{Error, Result};
 pub use graph::{ExternalId, Graph, NodeIndex, NodeMeta};
 pub use index::{FilteredSearch, HnswBatch, HnswCompaction, HnswIndex, HnswSnapshot, SearchHit};
+pub use layer::SearchScratch;
 pub use serialize::{EdgeView, Header, LoadedHnsw, MAGIC, VERSION, VectorView, load_file};

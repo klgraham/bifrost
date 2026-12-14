@@ -19,7 +19,7 @@ use crc32fast::Hasher;
 use memmap2::{Mmap, MmapOptions};
 
 use crate::{
-    Config, Error, HnswIndex, NodeIndex, NodeMeta, Result, SearchHit,
+    Config, Error, HnswIndex, NodeIndex, NodeMeta, Result, SearchHit, SearchScratch,
     index::hits_from_candidates,
     layer::{SearchGraph, search_knn},
     vector::cosine_distance_unchecked,
@@ -225,10 +225,38 @@ impl LoadedHnsw {
     /// The graph and vectors stay mapped; nothing is copied into an owned
     /// [`HnswIndex`].
     pub fn search_with_ef(&self, query: &[f32], k: usize, ef: u16) -> Result<Vec<SearchHit>> {
+        let mut hits = Vec::new();
+        self.search_with_ef_into(query, k, ef, &mut SearchScratch::default(), &mut hits)?;
+        Ok(hits)
+    }
+
+    /// Like [`Self::search`], replacing `hits` on success and leaving it empty
+    /// on error. Reuse both buffers across calls, one pair per worker.
+    pub fn search_into(
+        &self,
+        query: &[f32],
+        k: usize,
+        scratch: &mut SearchScratch,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<()> {
+        self.search_with_ef_into(query, k, self.header.ef_search, scratch, hits)
+    }
+
+    /// Like [`Self::search_into`] with a one-call candidate width of `max(ef, k)`.
+    pub fn search_with_ef_into(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: u16,
+        scratch: &mut SearchScratch,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<()> {
+        hits.clear();
         self.check_vector(query)?;
+        scratch.decoded.resize(usize::from(self.header.dim), 0.0);
         let graph = MappedSearch {
             loaded: self,
-            scratch: RefCell::new(vec![0.0; usize::from(self.header.dim)]),
+            scratch: RefCell::new(&mut scratch.decoded),
         };
         let entry_point = (self.header.node_count > 0).then_some(self.header.entry_point);
         let candidates = search_knn(
@@ -236,11 +264,12 @@ impl LoadedHnsw {
             query,
             k,
             ef,
-            entry_point,
-            self.header.entry_level,
+            (entry_point, self.header.entry_level),
             |_| true,
+            &mut scratch.traversal,
         )?;
-        Ok(hits_from_candidates(&graph, candidates))
+        hits_from_candidates(&graph, candidates, hits);
+        Ok(())
     }
 
     /// Number of nodes in the snapshot.
@@ -400,7 +429,7 @@ impl<'a> EdgeView<'a> {
 
 struct MappedSearch<'a> {
     loaded: &'a LoadedHnsw,
-    scratch: RefCell<Vec<f32>>,
+    scratch: RefCell<&'a mut [f32]>,
 }
 
 impl SearchGraph for MappedSearch<'_> {

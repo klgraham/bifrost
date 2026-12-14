@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-13
+
+- Reuse caller-owned `SearchScratch` and result vectors with `search_into`
+  and `search_with_ef_into` on live, snapshot and memory-mapped readers.
 
 - **Breaking Rust change.** `ExternalId` is now `u64` across inserts, batches,
   filters, node metadata, hits and `Error::DuplicateExternalId`. Convert

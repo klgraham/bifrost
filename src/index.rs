@@ -8,7 +8,7 @@ mod compaction;
 pub use compaction::HnswCompaction;
 
 use crate::{
-    Config, Error, ExternalId, Graph, NodeIndex, NodeMeta, Result,
+    Config, Error, ExternalId, Graph, NodeIndex, NodeMeta, Result, SearchScratch,
     layer::{
         Candidate, SearchGraph, SearchResult, VisitedList, search_knn, search_layer_excluding,
         select_neighbors_heuristic,
@@ -176,22 +176,19 @@ enum WriteMode {
 /// Results are nearest-first; equal distances sort by external id.
 pub(crate) fn hits_from_candidates<G: SearchGraph>(
     graph: &G,
-    candidates: Vec<Candidate>,
-) -> Vec<SearchHit> {
-    let mut hits = candidates
-        .into_iter()
-        .map(|candidate| {
-            let node = graph
-                .node(candidate.node_index)
-                .expect("search candidates refer to existing nodes");
-            SearchHit {
-                id: node.external_id,
-                distance: candidate.distance,
-            }
-        })
-        .collect::<Vec<_>>();
-    hits.sort_by(SearchHit::compare);
-    hits
+    candidates: &[Candidate],
+    hits: &mut Vec<SearchHit>,
+) {
+    hits.extend(candidates.iter().map(|candidate| {
+        let node = graph
+            .node(candidate.node_index)
+            .expect("search candidates refer to existing nodes");
+        SearchHit {
+            id: node.external_id,
+            distance: candidate.distance,
+        }
+    }));
+    hits.sort_unstable_by(SearchHit::compare);
 }
 
 impl HnswIndex {
@@ -413,6 +410,30 @@ impl HnswIndex {
     /// Overrides the stored query width for one search, using `max(ef, k)`.
     pub fn search_with_ef(&self, query: &[f32], k: usize, ef: u16) -> Result<Vec<SearchHit>> {
         self.state.search_with_ef(query, k, ef)
+    }
+
+    /// Like [`Self::search`], replacing `hits` on success and leaving it empty
+    /// on error. Reuse both buffers across calls, one pair per worker.
+    pub fn search_into(
+        &self,
+        query: &[f32],
+        k: usize,
+        scratch: &mut SearchScratch,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<()> {
+        self.search_with_ef_into(query, k, self.state.config.ef_search, scratch, hits)
+    }
+
+    /// Like [`Self::search_into`] with a one-call candidate width of `max(ef, k)`.
+    pub fn search_with_ef_into(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: u16,
+        scratch: &mut SearchScratch,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<()> {
+        self.state.search_with_ef_into(query, k, ef, scratch, hits)
     }
 
     /// Inserts vectors sequentially and assigns dense external IDs starting at zero.
@@ -670,20 +691,49 @@ impl HnswSnapshot {
     ///
     /// The search width is `max(ef, k)`. The captured [`Config::ef_search`] is unchanged.
     pub fn search_with_ef(&self, query: &[f32], k: usize, ef: u16) -> Result<Vec<SearchHit>> {
+        let mut hits = Vec::new();
+        self.search_with_ef_into(query, k, ef, &mut SearchScratch::default(), &mut hits)?;
+        Ok(hits)
+    }
+
+    /// Like [`Self::search`], replacing `hits` on success and leaving it empty
+    /// on error. Reuse both buffers across calls, one pair per worker.
+    pub fn search_into(
+        &self,
+        query: &[f32],
+        k: usize,
+        scratch: &mut SearchScratch,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<()> {
+        self.search_with_ef_into(query, k, self.config.ef_search, scratch, hits)
+    }
+
+    /// Like [`Self::search_into`] with a one-call candidate width of `max(ef, k)`.
+    pub fn search_with_ef_into(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: u16,
+        scratch: &mut SearchScratch,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<()> {
+        hits.clear();
         self.check_vector(query)?;
         if self.retired_len() != 0 {
-            return Ok(self.filtered(query, k, ef, |_| true)?.hits);
+            self.filtered(query, k, ef, |_| true, scratch, hits)?;
+            return Ok(());
         }
         let candidates = search_knn(
             &self.graph,
             query,
             k,
             ef,
-            self.entry_point,
-            self.entry_level,
+            (self.entry_point, self.entry_level),
             |_| true,
+            &mut scratch.traversal,
         )?;
-        Ok(hits_from_candidates(&self.graph, candidates))
+        hits_from_candidates(&self.graph, candidates, hits);
+        Ok(())
     }
 
     /// Returns `min(k, eligible live IDs)` hits ordered by distance, then
@@ -732,7 +782,19 @@ impl HnswSnapshot {
         allow: impl Fn(ExternalId) -> bool,
     ) -> Result<FilteredSearch> {
         self.check_vector(query)?;
-        self.filtered(query, k, self.config.ef_search, allow)
+        let mut hits = Vec::new();
+        let used_fallback = self.filtered(
+            query,
+            k,
+            self.config.ef_search,
+            allow,
+            &mut SearchScratch::default(),
+            &mut hits,
+        )?;
+        Ok(FilteredSearch {
+            hits,
+            used_fallback,
+        })
     }
 
     fn filtered(
@@ -741,7 +803,9 @@ impl HnswSnapshot {
         k: usize,
         ef: u16,
         allow: impl Fn(ExternalId) -> bool,
-    ) -> Result<FilteredSearch> {
+        scratch: &mut SearchScratch,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<bool> {
         let k = k.min(self.len());
         let all_live = self.retired_len() == 0;
         let candidates = search_knn(
@@ -749,23 +813,20 @@ impl HnswSnapshot {
             query,
             k,
             ef,
-            self.entry_point,
-            self.entry_level,
+            (self.entry_point, self.entry_level),
             |node| {
                 let id = self.graph.node(node).expect("valid graph node").external_id;
                 (all_live || self.external_to_internal.get(&id) == Some(&node)) && allow(id)
             },
+            &mut scratch.traversal,
         )?;
         let used_fallback = candidates.len() < k;
-        let hits = if used_fallback {
-            self.exact_filtered(query, k, allow)
+        if used_fallback {
+            self.exact_filtered(query, k, allow, hits);
         } else {
-            hits_from_candidates(&self.graph, candidates)
-        };
-        Ok(FilteredSearch {
-            hits,
-            used_fallback,
-        })
+            hits_from_candidates(&self.graph, candidates, hits);
+        }
+        Ok(used_fallback)
     }
 
     fn exact_filtered(
@@ -773,10 +834,10 @@ impl HnswSnapshot {
         query: &[f32],
         k: usize,
         allow: impl Fn(ExternalId) -> bool,
-    ) -> Vec<SearchHit> {
+        hits: &mut Vec<SearchHit>,
+    ) {
         // The map visits only the latest version of each live ID. Recompute
         // the full top k so an unreachable nearer hit can displace a graph hit.
-        let mut hits = Vec::new();
         for (&id, &node) in self.external_to_internal.iter() {
             if allow(id) {
                 hits.push(SearchHit {
@@ -792,7 +853,6 @@ impl HnswSnapshot {
         }
         hits.sort_unstable_by(SearchHit::compare);
         hits.truncate(k);
-        hits
     }
 
     /// Number of live IDs. [`Graph::node_count`] also counts removed and
@@ -1155,9 +1215,10 @@ mod tests {
         index.insert(10, &[0.0, 1.0]).unwrap();
         // Plant distances that a cosine recompute against either stored
         // vector would not produce (self-distance 0, orthogonal 1).
-        let hits = hits_from_candidates(
+        let mut hits = Vec::new();
+        hits_from_candidates(
             index.graph(),
-            vec![
+            &[
                 Candidate {
                     node_index: 0,
                     distance: 0.5,
@@ -1167,6 +1228,7 @@ mod tests {
                     distance: 0.5,
                 },
             ],
+            &mut hits,
         );
         assert_eq!(
             hits,

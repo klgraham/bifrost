@@ -38,6 +38,7 @@ pub(crate) enum VisitedList {
     Stamps {
         stamps: Vec<u32>,
         generation: u32,
+        len: usize,
     },
     Bitmap {
         words: Vec<u64>,
@@ -52,8 +53,7 @@ pub(crate) enum VisitedList {
 impl std::fmt::Debug for VisitedList {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let len = match self {
-            Self::Stamps { stamps, .. } => stamps.len(),
-            Self::Bitmap { len, .. } | Self::Sparse { len, .. } => *len,
+            Self::Stamps { len, .. } | Self::Bitmap { len, .. } | Self::Sparse { len, .. } => *len,
         };
         formatter
             .debug_struct("VisitedList")
@@ -67,6 +67,7 @@ impl VisitedList {
         Self::Stamps {
             stamps: Vec::new(),
             generation: 0,
+            len: 0,
         }
     }
 
@@ -80,7 +81,12 @@ impl VisitedList {
     /// Starts a new layer. The graph may have grown since the previous hop.
     pub(crate) fn prepare(&mut self, node_count: usize) {
         match self {
-            Self::Stamps { stamps, generation } => {
+            Self::Stamps {
+                stamps,
+                generation,
+                len,
+            } => {
+                *len = node_count;
                 if stamps.len() < node_count {
                     stamps.resize(node_count, 0);
                 }
@@ -115,8 +121,12 @@ impl VisitedList {
     /// neighbor. The bitmap's padded bits never represent valid nodes.
     pub(crate) fn mark(&mut self, node: NodeIndex) -> Option<bool> {
         match self {
-            Self::Stamps { stamps, generation } => {
-                let slot = stamps.get_mut(node as usize)?;
+            Self::Stamps {
+                stamps,
+                generation,
+                len,
+            } => {
+                let slot = stamps[..*len].get_mut(node as usize)?;
                 let seen = *slot == *generation;
                 *slot = *generation;
                 Some(seen)
@@ -136,6 +146,49 @@ impl VisitedList {
             }
         }
     }
+}
+
+/// Reusable query storage for live indexes, snapshots and mapped files.
+///
+/// Give each concurrent worker its own scratch and output vector. Both retain
+/// capacity across calls, including changes of index, dimension and query width.
+/// Stamps use four bytes per physical node plus spare capacity. Drop the scratch
+/// to release its buffers.
+///
+/// ```
+/// use bifrost::{Config, HnswIndex, SearchScratch};
+/// let mut index = HnswIndex::new(Config { dim: 2, ..Config::default() })?;
+/// index.insert(7, &[1., 0.])?;
+/// let mut scratch = SearchScratch::default();
+/// let mut hits = Vec::new();
+/// for query in [[1., 0.], [0., 1.]] {
+///     index.search_into(&query, 10, &mut scratch, &mut hits)?;
+///     assert_eq!(hits[0].id, 7);
+/// }
+/// # Ok::<(), bifrost::Error>(())
+/// ```
+#[derive(Default)]
+pub struct SearchScratch {
+    pub(crate) traversal: Traversal,
+    pub(crate) decoded: Vec<f32>,
+}
+
+#[derive(Default)]
+pub(crate) struct Traversal {
+    visited: VisitedList,
+    layer: LayerBuffers,
+}
+
+impl Default for VisitedList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Default)]
+struct LayerBuffers {
+    frontier: BinaryHeap<Reverse<Candidate>>,
+    candidates: Vec<Candidate>,
 }
 
 #[derive(Debug)]
@@ -267,12 +320,25 @@ pub(crate) fn search_layer_excluding<G>(
 where
     G: SearchGraph,
 {
-    walk_layer(graph, entry_point, level, query, ef, visited, |node| {
-        if excluded == Some(node) {
-            Visit::Skip
-        } else {
-            Visit::Include
-        }
+    let mut layer = LayerBuffers::default();
+    let nearest = walk_layer(
+        graph,
+        entry_point,
+        level,
+        query,
+        ef,
+        (visited, &mut layer),
+        |node| {
+            if excluded == Some(node) {
+                Visit::Skip
+            } else {
+                Visit::Include
+            }
+        },
+    )?;
+    Ok(SearchResult {
+        nearest,
+        candidates: layer.candidates,
     })
 }
 
@@ -290,9 +356,9 @@ fn walk_layer(
     level: u8,
     query: &[f32],
     ef: u32,
-    visited: &mut VisitedList,
+    (visited, layer): (&mut VisitedList, &mut LayerBuffers),
     classify: impl Fn(NodeIndex) -> Visit,
-) -> Result<SearchResult> {
+) -> Result<NodeIndex> {
     let entry_distance = graph.distance(entry_point, level, query)?;
     let ef = ef.min(graph.node_count()).max(1) as usize;
     visited.prepare(graph.node_count() as usize);
@@ -301,8 +367,13 @@ fn walk_layer(
     };
     debug_assert!(!seen, "fresh generation must not have marked the entry");
 
-    let mut frontier = BinaryHeap::with_capacity(ef);
-    let mut results = Vec::new();
+    let LayerBuffers {
+        frontier,
+        candidates: results,
+    } = layer;
+    frontier.clear();
+    frontier.reserve(ef);
+    results.clear();
 
     let admission = classify(entry_point);
     if !matches!(admission, Visit::Skip) {
@@ -312,7 +383,7 @@ fn walk_layer(
         };
         frontier.push(Reverse(entry));
         if matches!(admission, Visit::Include) {
-            insert_bounded(&mut results, entry, ef);
+            insert_bounded(results, entry, ef);
         }
     }
 
@@ -327,7 +398,7 @@ fn walk_layer(
         }
 
         for neighbor in graph.neighbors(level, current.node_index) {
-            // Neighbors outside the stamp buffer are skipped (mmap safety).
+            // Neighbors outside the current graph are skipped (mmap safety).
             let Some(seen) = visited.mark(neighbor) else {
                 continue;
             };
@@ -355,7 +426,7 @@ fn walk_layer(
                 }
                 frontier.push(Reverse(candidate));
                 if matches!(admission, Visit::Include) {
-                    insert_bounded(&mut results, candidate, ef);
+                    insert_bounded(results, candidate, ef);
                 }
             }
         }
@@ -368,54 +439,49 @@ fn walk_layer(
     let nearest = results
         .first()
         .map_or(entry_point, |candidate| candidate.node_index);
-    Ok(SearchResult {
-        nearest,
-        candidates: results,
-    })
+    Ok(nearest)
 }
 
 /// Greedy multi-layer descent. Only layer zero produces hits, so upper
 /// layers remain unfiltered even when the entry point has been removed.
-pub(crate) fn search_knn<G>(
-    graph: &G,
+pub(crate) fn search_knn<'a>(
+    graph: &impl SearchGraph,
     query: &[f32],
     k: usize,
     ef_search: u16,
-    entry_point: Option<NodeIndex>,
-    entry_level: u8,
+    (entry_point, entry_level): (Option<NodeIndex>, u8),
     eligible: impl Fn(NodeIndex) -> bool,
-) -> Result<Vec<Candidate>>
-where
-    G: SearchGraph,
-{
-    if k == 0 {
-        return Ok(Vec::new());
-    }
-    let Some(mut entry_point) = entry_point else {
-        return Ok(Vec::new());
+    scratch: &'a mut Traversal,
+) -> Result<&'a [Candidate]> {
+    let Some(mut entry_point) = entry_point.filter(|_| k != 0) else {
+        return Ok(&[]);
     };
-
-    let mut visited = VisitedList::new();
-    let mut level = entry_level;
-    while level > 0 {
-        entry_point =
-            search_layer_excluding(graph, entry_point, level, query, 1, None, &mut visited)?
-                .nearest;
-        level -= 1;
+    let Traversal { visited, layer } = scratch;
+    for level in (1..=entry_level).rev() {
+        entry_point = walk_layer(
+            graph,
+            entry_point,
+            level,
+            query,
+            1,
+            (visited, layer),
+            |_| Visit::Include,
+        )?;
     }
 
     // HNSW / hnswlib expand the layer-0 candidate list to at least k so a
     // caller asking for more neighbors than `ef_search` still receives them.
     let requested = u32::try_from(k).unwrap_or(u32::MAX);
     let ef = u32::from(ef_search).max(requested);
-    let result = walk_layer(graph, entry_point, 0, query, ef, &mut visited, |node| {
+    walk_layer(graph, entry_point, 0, query, ef, (visited, layer), |node| {
         if eligible(node) {
             Visit::Include
         } else {
             Visit::RouteOnly
         }
     })?;
-    Ok(result.candidates.into_iter().take(k).collect())
+    layer.candidates.truncate(k);
+    Ok(&layer.candidates)
 }
 
 #[cfg(test)]
@@ -567,7 +633,9 @@ mod tests {
         graph.add_bidirectional_edge(0, 0, 1).unwrap();
         graph.add_bidirectional_edge(0, 1, 2).unwrap();
         graph.add_bidirectional_edge(0, 2, 3).unwrap();
-        let candidates = search_knn(&graph, &[1.0], 4, 2, Some(0), 0, |_| true).unwrap();
+        let mut scratch = Traversal::default();
+        let candidates =
+            search_knn(&graph, &[1.0], 4, 2, (Some(0), 0), |_| true, &mut scratch).unwrap();
         assert_eq!(candidates.len(), 4);
     }
 
@@ -585,11 +653,15 @@ mod tests {
         assert_eq!(visited.mark(1), Some(false));
 
         let mut visited = VisitedList::Stamps {
-            stamps: vec![1, 1],
+            stamps: vec![1, 2],
             generation: u32::MAX,
+            len: 2,
         };
-        visited.prepare(2);
+        visited.prepare(1);
+        assert_eq!(visited.mark(0), Some(false));
+        assert_eq!(visited.mark(1), None);
         assert!(matches!(visited, VisitedList::Stamps { generation: 1, .. }));
+        visited.prepare(2);
         assert_eq!(visited.mark(1), Some(false));
         assert_eq!(visited.mark(0), Some(false));
         assert_eq!(visited.mark(0), Some(true));
