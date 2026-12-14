@@ -16,7 +16,7 @@ categories = ["algorithms", "data-structures"]
 name = "bifrost"
 
 [dependencies]
-chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
+chacha20 = { version = "0.10.2", default-features = false, features = ["rng"] }
 crc32fast = "1.5"
 memmap2 = "0.9"
 rand = "0.10"
