@@ -13,7 +13,7 @@ fn config() -> Config {
     }
 }
 
-fn ids(hits: &[SearchHit]) -> Vec<u32> {
+fn ids(hits: &[SearchHit]) -> Vec<u64> {
     hits.iter().map(|hit| hit.id).collect()
 }
 

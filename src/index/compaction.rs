@@ -93,14 +93,12 @@ impl HnswCompaction {
             return Ok(None);
         }
         // The largest successfully inserted ID is the cursor. An exclusive
-        // bound handles sparse IDs (including u32::MAX) without arithmetic,
+        // bound handles sparse IDs (including u64::MAX) without arithmetic,
         // a scan over retired nodes, or a second list of IDs.
         let start = self
             .output
-            .state
-            .external_to_internal
-            .last()
-            .map_or(Bound::Unbounded, |(&id, _)| Bound::Excluded(id));
+            .max_external_id()
+            .map_or(Bound::Unbounded, Bound::Excluded);
         let live = self
             .source
             .external_to_internal
@@ -129,7 +127,7 @@ mod tests {
         })?;
         index.insert(9, &[1., 0.])?;
         index.insert(0, &[0., 1.])?;
-        index.insert(u32::MAX, &[-1., 0.])?;
+        index.insert(u64::MAX, &[-1., 0.])?;
         let mut batch = index.snapshot().begin_batch();
         batch.upsert(9, &[0., -1.])?;
         let source = batch.finish()?;

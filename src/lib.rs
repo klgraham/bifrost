@@ -38,15 +38,16 @@
 //!
 //! # Persistence
 //!
-//! [`HnswIndex::save`] writes a `.hnsw` v3 snapshot (temp + `sync_all` +
-//! `rename`). [`load_file`] / [`LoadedHnsw::open`] map that file and
-//! [`LoadedHnsw::search`] walks it in place. Valid v2 files are rewritten to
-//! v3 on load. Do not mutate a mapped file while [`LoadedHnsw`] lives.
+//! [`HnswIndex::save`] writes a `.hnsw` v3 snapshot if all IDs fit in `u32`
+//! and v4 otherwise. [`load_file`] and [`LoadedHnsw::open`] map both versions
+//! for in-place search. Valid v2 files are rewritten to v3 on load.
+//! Do not mutate a mapped file while [`LoadedHnsw`] lives.
 //!
 //! # Limits
 //!
 //! Logical removal, replacement and filtering are scoped to in-memory
-//! snapshots. The v3 file format stores a single node per external ID.
+//! snapshots. Both file layouts store a single node per [`ExternalId`] (`u64`).
+//! Graph positions, vector offsets and neighbors remain `u32`.
 //! [`HnswIndex::build`] assigns IDs `0..n-1` and is a convenience for an
 //! empty index; a second `build` or any colliding ID returns
 //! [`Error::DuplicateExternalId`].
@@ -61,10 +62,12 @@
 //!     rng_seed: Some(42),
 //!     ..Config::default()
 //! })?;
-//! index.insert(100, &[1.0, 0.0, 0.0, 0.0])?;
-//! index.insert(200, &[0.0, 1.0, 0.0, 0.0])?;
+//! let old_id: u32 = 100;
+//! let record_id = (1_u64 << 32) + u64::from(old_id);
+//! index.insert(record_id, &[1.0, 0.0, 0.0, 0.0])?;
+//! index.insert(u64::from(old_id), &[0.0, 1.0, 0.0, 0.0])?;
 //! let hits = index.search(&[1.0, 0.0, 0.0, 0.0], 10)?;
-//! assert_eq!(hits[0].id, 100);
+//! assert_eq!(hits[0].id, record_id);
 //!
 //! let path = std::env::temp_dir().join(format!(
 //!     "bifrost-overview-{}.hnsw",
@@ -72,7 +75,8 @@
 //! ));
 //! index.save(&path)?;
 //! let loaded = load_file(&path)?;
-//! assert_eq!(loaded.search(&[1.0, 0.0, 0.0, 0.0], 1)?[0].id, 100);
+//! assert_eq!(loaded.header().version, 4);
+//! assert_eq!(loaded.search(&[1.0, 0.0, 0.0, 0.0], 1)?[0].id, record_id);
 //! # let _ = std::fs::remove_file(&path);
 //! # Ok::<(), bifrost::Error>(())
 //! ```

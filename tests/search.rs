@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bifrost::{Config, Error, HnswIndex, LoadedHnsw};
+use bifrost::{Config, Error, HnswIndex, LoadedHnsw, SearchHit};
 
 fn temporary_file(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -28,9 +28,64 @@ fn four_node_index(ef_search: u16) -> HnswIndex {
         .iter()
         .enumerate()
     {
-        index.insert(id as u32, vector).unwrap();
+        index.insert(id as u64, vector).unwrap();
     }
     index
+}
+
+#[test]
+fn full_width_ids_survive_ties_and_a_mapped_format_upgrade() -> bifrost::Result<()> {
+    let path = temporary_file("wide-ids");
+    let mut index = HnswIndex::new(Config {
+        dim: 2,
+        level_mult: 1.0,
+        rng_seed: Some(62),
+        ..Config::default()
+    })?;
+    let query = [1., 0.];
+    let max32 = u64::from(u32::MAX);
+    let high = 1_u64 << 32;
+    let ids = [0, max32, high, high + 7, 7, u64::MAX];
+    for &id in &ids[..2] {
+        index.insert(id, &query)?;
+    }
+    index.save(&path)?;
+    let compact = LoadedHnsw::open(&path)?;
+    assert_eq!(compact.header().version, 3);
+
+    for &id in &ids[2..] {
+        index.insert(id, &query)?;
+    }
+    let pinned = index.snapshot();
+    let k = ids.len();
+    let expected = [0, 7, max32, high, high + 7, u64::MAX].map(|id| SearchHit { id, distance: 0. });
+    assert_eq!(index.search(&query, k)?, expected);
+    assert_eq!(index.search_with_ef(&query, k, 1)?, expected);
+    assert_eq!(pinned.search(&query, k)?, expected);
+    assert_eq!(pinned.search_with_ef(&query, k, 1)?, expected);
+
+    index.save(&path)?;
+    let wide = LoadedHnsw::open(&path)?;
+    assert_eq!(wide.header().version, 4);
+    assert_eq!(wide.search(&query, k)?, expected);
+    assert_eq!(wide.search_with_ef(&query, k, 1)?, expected);
+    for (node, id) in (0..).zip(ids) {
+        let meta = index.node(node).unwrap();
+        assert_eq!(meta.external_id, id);
+        assert_eq!(meta.vector_offset, 2 * node);
+        assert_eq!(pinned.node(node), Some(meta));
+        assert_eq!(wide.node(node), Some(meta));
+        assert_eq!(
+            wide.edges(0, node).iter().collect::<Vec<_>>(),
+            index.edges(0, node)
+        );
+    }
+    // The original mapping still refers to the compact file after rename.
+    assert_eq!(compact.node(1).unwrap().external_id, max32);
+    assert_eq!(compact.search(&query, k)?, [expected[0], expected[2]]);
+    drop((compact, wide));
+    fs::remove_file(path)?;
+    Ok(())
 }
 
 #[test]

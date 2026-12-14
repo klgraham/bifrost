@@ -1,12 +1,12 @@
 # Insert and search
 
-Insert and search let a caller add unit-normalized vectors under sparse `u32`
+Insert and search let a caller add unit-normalized vectors under sparse `u64`
 external IDs and retrieve at most `k` nearest neighbors by cosine distance
 (`1 - dot`) without rebuilding the index.
 
 ## Sub-features
 
-- `insert-sparse-id` inserts a vector under a caller-chosen `u32` id.
+- `insert-sparse-id` inserts a vector under a caller-chosen `u64` id.
 - `search-k` returns at most `k` `SearchHit { id, distance }` values sorted by
   distance then id.
 - `search-empty` returns an empty `Vec` for an empty index or `k == 0`.

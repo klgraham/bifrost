@@ -99,7 +99,7 @@ fn base_index(count: u32) -> HnswIndex {
     })
     .unwrap();
     for id in 0..count {
-        index.insert(id, &vector(id)).unwrap();
+        index.insert(u64::from(id), &vector(id)).unwrap();
     }
 
     index
@@ -117,7 +117,7 @@ fn batch_us(
         let mut batch = fork();
         let start = Instant::now();
         for (i, v) in input.iter().enumerate() {
-            batch.insert(count + i as u32, v).unwrap();
+            batch.insert(u64::from(count) + i as u64, v).unwrap();
         }
         let after = batch.finish().unwrap();
         *sample = start.elapsed().as_micros();
@@ -192,7 +192,7 @@ fn guard_batch_allocations() {
     })
     .unwrap();
     for count in [65_535, 65_536] {
-        for id in index.len() as u32..count {
+        for id in index.len() as u64..count {
             index.insert(id, &[1.0, 0.0]).unwrap();
         }
         let region = Region::new(ALLOC);

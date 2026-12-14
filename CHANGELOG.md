@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Breaking Rust change.** `ExternalId` is now `u64` across inserts, batches,
+  filters, node metadata, hits and `Error::DuplicateExternalId`. Convert
+  typed `u32` inputs with `u64::from(id)`. Graph positions and neighbor
+  entries remain `u32`.
+- Save the existing byte-compatible v3 layout for IDs up to `u32::MAX`.
+  Larger IDs select [v4](docs/file-format.md), adding four bytes per node.
+  Upgrade readers before writing wide IDs. Valid v2 files still migrate to
+  v3. `VERSION` is the newest supported version (4). Read `header().version`
+  for the mapped file's version.
+- Reject malformed edge spans and trailing edge data before returning a
+  mapping or migrating a snapshot.
 - Add incremental compaction for in-memory snapshots. Applications can
   monitor retired nodes, rebuild a bounded number of live vectors per step
   and publish the result after checking the source is still current.
@@ -10,8 +21,7 @@
   triggers an exact scan over live IDs.
 - Add owned `HnswSnapshot` readers and all-or-nothing `HnswBatch` inserts
   with shared graph storage. Batch inserts always validate vectors. A failed
-  batch returns the first insertion error on later calls. The v3 file format
-  is unchanged.
+  batch returns the first insertion error on later calls.
 - Run the verification skill with a standalone Rust tool. Setup and offline
   verification use the pinned Rust toolchain and native build tools.
 - Narrow the crate-root persistence surface (0.x break). `mod serialize` is
